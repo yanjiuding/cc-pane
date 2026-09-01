@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, "release/*", "dev/*"]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, "release/*", "dev/*"]
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,7 +44,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # macos 在列是刚性要求：src-tauri/src/lib.rs 有数百行
+        # #[cfg(target_os = "macos")]，没有它这些分支只在打 tag 发版时才第一次被编译
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -102,8 +104,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
+      # --no-fail-fast：单个测试二进制失败不得掩盖其余包的结果——实测
+      # start_runner_integration flaky 时曾把 cc-panes-core 的整组集成测试
+      # 挡在 fail-fast 后面，真实失败（terminal_path_link 意图锁）随之漏网。
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   tauri-build-check:
     name: Tauri Build Check (${{ matrix.os }})

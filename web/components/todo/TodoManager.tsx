@@ -1,37 +1,18 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import {
-  Plus,
-  ListTodo,
-  Loader2,
-} from "lucide-react";
-import {
-  DndContext,
-  closestCenter,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from "@dnd-kit/core";
-import {
-  SortableContext,
-  verticalListSortingStrategy,
-  arrayMove,
-} from "@dnd-kit/sortable";
-import { Button } from "@/components/ui/button";
-import { EmptyState } from "@/components/ui/EmptyState";
-import { useTodoStore } from "@/stores";
-import TodoSidebar from "./TodoSidebar";
-import TodoFilterBar, { type GroupMode } from "./TodoFilterBar";
-import { SortableTodoListItem } from "./TodoListItem";
-import TodoTagGroup from "./TodoTagGroup";
+import { usePanesStore, useTodoStore } from "@/stores";
+import { focusTab } from "@/hooks/useFocusTab";
+import { asTabId } from "@/types/ids";
+import { clampSidebarWidth, loadSidebarWidth, saveSidebarWidth } from "@/lib/sidebarWidth";
+import { type GroupMode } from "./TodoFilterBar";
 import TodoEditor from "./TodoEditor";
 import TodoOverview from "./TodoOverview";
+import TodoTaskListPanel from "./TodoTaskListPanel";
 import type { TodoEditForm } from "./TodoEditor";
 import type {
   TodoItem,
+  TodoPriority,
   TodoStatus,
   TodoScope,
   CreateTodoRequest,
@@ -43,6 +24,15 @@ interface TodoManagerProps {
   scope: string;
   /** Tab 的 scopeRef 值（如工作空间名或项目路径） */
   scopeRef: string;
+  /** Defers Todo loading until the view has been visited. */
+  enabled?: boolean;
+  /** Lets the app shell place Todo's list in the shared sidebar transition. */
+  children?: (parts: TodoManagerParts) => ReactNode;
+}
+
+interface TodoManagerParts {
+  sidebar: ReactNode;
+  content: ReactNode;
 }
 
 /** 状态循环：todo → in_progress → done → todo */
@@ -52,7 +42,18 @@ function nextStatus(current: TodoStatus): TodoStatus {
   return cycle[(idx + 1) % cycle.length];
 }
 
-export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
+function nextPriority(current: TodoPriority): TodoPriority {
+  const cycle: TodoPriority[] = ["low", "medium", "high"];
+  const index = cycle.indexOf(current);
+  return cycle[(index + 1) % cycle.length];
+}
+
+export default function TodoManager({
+  scope,
+  scopeRef,
+  enabled = true,
+  children,
+}: TodoManagerProps) {
   const { t } = useTranslation("dialogs");
   const { t: tNotify } = useTranslation("notifications");
 
@@ -64,6 +65,12 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
   const filterScope = useTodoStore((s) => s.filterScope);
   const filterPriority = useTodoStore((s) => s.filterPriority);
   const filterType = useTodoStore((s) => s.filterType);
+  const sortBy = useTodoStore((s) => s.sortBy);
+  const selectedIds = useTodoStore((s) => s.selectedIds);
+  const stats = useTodoStore((s) => s.stats);
+  const activities = useTodoStore((s) => s.activities);
+  const activitiesLoading = useTodoStore((s) => s.activitiesLoading);
+  const savedFilters = useTodoStore((s) => s.savedFilters);
   const searchText = useTodoStore((s) => s.searchText);
   const loadList = useTodoStore((s) => s.loadList);
   const create = useTodoStore((s) => s.create);
@@ -74,6 +81,11 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
   const setFilterScope = useTodoStore((s) => s.setFilterScope);
   const setFilterPriority = useTodoStore((s) => s.setFilterPriority);
   const setFilterType = useTodoStore((s) => s.setFilterType);
+  const clearFilters = useTodoStore((s) => s.clearFilters);
+  const setSortBy = useTodoStore((s) => s.setSortBy);
+  const toggleSelected = useTodoStore((s) => s.toggleSelected);
+  const clearSelection = useTodoStore((s) => s.clearSelection);
+  const batchUpdateStatus = useTodoStore((s) => s.batchUpdateStatus);
   const customTypes = useTodoStore((s) => s.customTypes);
   const setSearchText = useTodoStore((s) => s.setSearchText);
   const setContext = useTodoStore((s) => s.setContext);
@@ -85,9 +97,36 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
   const addSubtask = useTodoStore((s) => s.addSubtask);
   const toggleSubtask = useTodoStore((s) => s.toggleSubtask);
   const deleteSubtask = useTodoStore((s) => s.deleteSubtask);
+  const loadActivities = useTodoStore((s) => s.loadActivities);
+  const saveCurrentFilter = useTodoStore((s) => s.saveCurrentFilter);
+  const applySavedFilter = useTodoStore((s) => s.applySavedFilter);
+  const removeSavedFilter = useTodoStore((s) => s.removeSavedFilter);
+  const dispatchInfoByTodoId = useTodoStore((s) => s.dispatchInfoByTodoId);
+
+  // todoId → sessionId（仅有会话可跳的才给徽章数据）
+  const dispatchSessionByTodoId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [todoId, info] of Object.entries(dispatchInfoByTodoId)) {
+      if (info.sessionId) map[todoId] = info.sessionId;
+    }
+    return map;
+  }, [dispatchInfoByTodoId]);
+
+  const handleOpenDispatchSession = useCallback((sessionId: string) => {
+    window.requestAnimationFrame(() => {
+      const panes = usePanesStore.getState();
+      const location = panes.findTabBySessionAcrossLayouts(sessionId);
+      if (location) {
+        focusTab(asTabId(location.tab.id), { switchAppView: true });
+      }
+    });
+  }, []);
 
   const [isCreating, setIsCreating] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
   const [groupMode, setGroupMode] = useState<GroupMode>("none");
+  const [listWidth, setListWidth] = useState(loadSidebarWidth);
   const [editForm, setEditForm] = useState<TodoEditForm>({
     title: "",
     description: "",
@@ -102,44 +141,25 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
     todoType: "",
   });
 
-  // 当前视图标题
-  const currentViewLabel = useMemo(() => {
-    if (viewMode === "my_day") return t("todoMyDay");
-    if (!filterScope) return t("todoAllTasks");
-    const scopeLabels: Record<string, string> = {
-      global: t("todoScopeGlobal"),
-      workspace: t("todoScopeWorkspace"),
-      project: t("todoScopeProject"),
-      external: t("todoScopeExternal"),
-      temp_script: t("todoScopeScript"),
-    };
-    return scopeLabels[filterScope] ?? t("todoAllTasks");
-  }, [viewMode, filterScope, t]);
-
   // 初始化：设置上下文并加载
   useEffect(() => {
+    if (!enabled) return;
     const validScope = scope as TodoScope | undefined;
     if (validScope && scopeRef) {
       setContext(validScope, scopeRef);
     }
     loadList();
     return () => reset();
-  }, [scope, scopeRef, setContext, loadList, reset]);
+  }, [enabled, scope, scopeRef, setContext, loadList, reset]);
 
   // 搜索去抖
   useEffect(() => {
+    if (!enabled) return;
     const timer = setTimeout(() => {
       loadList();
     }, 300);
     return () => clearTimeout(timer);
-  }, [searchText, loadList]);
-
-  // 列表加载后自动选中第一条
-  useEffect(() => {
-    if (!loading && todos.length > 0 && !selectedTodo && !isCreating) {
-      select(todos[0]);
-    }
-  }, [loading, todos, selectedTodo, isCreating, select]);
+  }, [enabled, searchText, loadList]);
 
   // 选中时填充编辑表单
   useEffect(() => {
@@ -158,63 +178,25 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
         todoType: selectedTodo.todoType ?? "",
       });
       setIsCreating(false);
+      setIsDirty(false);
     }
   }, [selectedTodo]);
 
-  // 通用分组计算
-  const groups = useMemo(() => {
-    if (groupMode === "none") return null;
-    const result = new Map<string, TodoItem[]>();
-    for (const todo of todos) {
-      const keys =
-        groupMode === "tag"
-          ? todo.tags.length > 0
-            ? todo.tags
-            : ["__untagged__"]
-          : groupMode === "status"
-            ? [todo.status]
-            : groupMode === "priority"
-              ? [todo.priority]
-              : [todo.scope]; // scope
-      for (const key of keys) {
-        const list = result.get(key) ?? [];
-        list.push(todo);
-        result.set(key, list);
-      }
+  useEffect(() => {
+    if (selectedTodo && !todos.some((todo) => todo.id === selectedTodo.id)) {
+      select(null);
     }
-    return result;
-  }, [todos, groupMode]);
+  }, [selectedTodo, todos, select]);
 
-  // 分组标签翻译映射
-  const groupLabelMap = useMemo((): Record<string, string> | null => {
-    if (groupMode === "none" || groupMode === "tag") return null;
-    if (groupMode === "status") {
-      return {
-        todo: t("todoTodo"),
-        in_progress: t("todoInProgress"),
-        done: t("todoDone"),
-      };
-    }
-    if (groupMode === "priority") {
-      return {
-        high: t("todoPriorityHigh"),
-        medium: t("todoPriorityMedium"),
-        low: t("todoPriorityLow"),
-      };
-    }
-    // scope
-    return {
-      global: t("todoScopeGlobal"),
-      workspace: t("todoScopeWorkspace"),
-      project: t("todoScopeProject"),
-      external: t("todoScopeExternal"),
-      temp_script: t("todoScopeScript"),
-    };
-  }, [groupMode, t]);
+  useEffect(() => {
+    if (selectedTodo) void loadActivities(selectedTodo.id);
+  }, [selectedTodo, loadActivities]);
 
   const handleNew = useCallback(() => {
+    if (isDirty && !window.confirm(t("todoUnsavedChanges"))) return;
     select(null);
     setIsCreating(true);
+    setIsDirty(false);
     setEditForm({
       title: "",
       description: "",
@@ -228,7 +210,16 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
       recurrence: "",
       todoType: "",
     });
-  }, [select, scope, scopeRef]);
+  }, [isDirty, select, scope, scopeRef, t]);
+
+  const handleSelectTodo = useCallback(
+    (todo: TodoItem) => {
+      if (isDirty && !window.confirm(t("todoUnsavedChanges"))) return;
+      setIsDirty(false);
+      select(todo);
+    },
+    [isDirty, select, t],
+  );
 
   const handleSave = useCallback(async () => {
     if (!editForm.title.trim()) {
@@ -258,6 +249,7 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
         };
         await create(request);
         setIsCreating(false);
+        setIsDirty(false);
         toast.success(tNotify("todoCreated"));
       } else if (selectedTodo) {
         const request: UpdateTodoRequest = {
@@ -274,6 +266,7 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
           todoType: editForm.todoType || undefined,
         };
         await update(selectedTodo.id, request);
+        setIsDirty(false);
         toast.success(tNotify("todoUpdated"));
       }
     } catch (e) {
@@ -294,9 +287,24 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
   );
 
   const handleCancel = useCallback(() => {
+    if (isDirty && !window.confirm(t("todoUnsavedChanges"))) return;
     setIsCreating(false);
+    setIsDirty(false);
     select(null);
-  }, [select]);
+  }, [isDirty, select, t]);
+
+  const handleBatchStatus = useCallback(
+    async (status: TodoStatus) => {
+      try {
+        await batchUpdateStatus(selectedIds, status);
+        setSelectionMode(false);
+        toast.success(tNotify("todoUpdated"));
+      } catch (e) {
+        toast.error(tNotify("operationFailed", { error: String(e) }));
+      }
+    },
+    [batchUpdateStatus, selectedIds, tNotify],
+  );
 
   const handleToggleStatus = useCallback(
     async (todo: TodoItem) => {
@@ -307,6 +315,17 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
       }
     },
     [update, tNotify]
+  );
+
+  const handleTogglePriority = useCallback(
+    async (todo: TodoItem) => {
+      try {
+        await update(todo.id, { priority: nextPriority(todo.priority) });
+      } catch (e) {
+        toast.error(tNotify("operationFailed", { error: String(e) }));
+      }
+    },
+    [update, tNotify],
   );
 
   const handleAddSubtask = useCallback(
@@ -343,164 +362,101 @@ export default function TodoManager({ scope, scopeRef }: TodoManagerProps) {
     [deleteSubtask, tNotify]
   );
 
-  // dnd-kit sensors
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor)
+  const showEditor = isCreating || Boolean(selectedTodo);
+  const showOverview = !showEditor;
+  const handleListResize = useCallback((deltaX: number) => {
+    setListWidth((width) => {
+      const nextWidth = clampSidebarWidth(width + deltaX);
+      saveSidebarWidth(nextWidth);
+      return nextWidth;
+    });
+  }, []);
+
+  const sidebar = (
+    <TodoTaskListPanel
+      width={listWidth}
+      todos={todos}
+      total={total}
+      loading={loading}
+      selectedTodo={selectedTodo}
+      filterStatus={filterStatus}
+      filterScope={filterScope}
+      filterPriority={filterPriority}
+      filterType={filterType}
+      sortBy={sortBy}
+      selectedIds={selectedIds}
+      stats={stats}
+      savedFilters={savedFilters}
+      searchText={searchText}
+      customTypes={customTypes}
+      viewMode={viewMode}
+      selectionMode={selectionMode}
+      groupMode={groupMode}
+      onResize={handleListResize}
+      onNew={handleNew}
+      onViewModeChange={setViewMode}
+      onScopeChange={setFilterScope}
+      onSelectionModeChange={setSelectionMode}
+      onClearSelection={clearSelection}
+      onBatchStatus={handleBatchStatus}
+      onStatusChange={setFilterStatus}
+      onPriorityChange={setFilterPriority}
+      onTypeChange={setFilterType}
+      onSearchChange={setSearchText}
+      onGroupModeChange={setGroupMode}
+      onSortChange={setSortBy}
+      onClearFilters={clearFilters}
+      onSaveFilter={saveCurrentFilter}
+      onApplySavedFilter={applySavedFilter}
+      onRemoveSavedFilter={removeSavedFilter}
+      onSelectTodo={handleSelectTodo}
+      onToggleStatus={handleToggleStatus}
+      onTogglePriority={handleTogglePriority}
+      onToggleMyDay={(todo) => toggleMyDay(todo.id)}
+      onDelete={handleDelete}
+      onToggleSelect={toggleSelected}
+      onReorder={(ids) => reorder(ids)}
+      dispatchSessionByTodoId={dispatchSessionByTodoId}
+      onOpenDispatchSession={handleOpenDispatchSession}
+    />
   );
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-      const oldIndex = todos.findIndex((t) => t.id === active.id);
-      const newIndex = todos.findIndex((t) => t.id === over.id);
-      if (oldIndex === -1 || newIndex === -1) return;
-      const reordered = arrayMove(todos, oldIndex, newIndex);
-      reorder(reordered.map((t) => t.id));
-    },
-    [todos, reorder]
-  );
+  const content = showEditor ? (
+    <TodoEditor
+      form={editForm}
+      isNew={isCreating}
+      subtasks={selectedTodo?.subtasks ?? []}
+      activities={activities}
+      activitiesLoading={activitiesLoading}
+      onChange={(form) => {
+        setEditForm(form);
+        setIsDirty(true);
+      }}
+      onSave={handleSave}
+      onCancel={handleCancel}
+      onDelete={selectedTodo ? () => handleDelete(selectedTodo.id) : undefined}
+      onToggleSubtask={handleToggleSubtask}
+      onDeleteSubtask={handleDeleteSubtask}
+      onAddSubtask={handleAddSubtask}
+    />
+  ) : showOverview ? (
+    <TodoOverview
+      todos={todos}
+      onSelectTodo={select}
+      onToggleStatus={handleToggleStatus}
+    />
+  ) : null;
 
-  const showEditor = isCreating || selectedTodo;
+  if (children) return children({ sidebar, content });
 
   return (
     <div className="flex h-full">
-      {/* 左侧导航 */}
-      <TodoSidebar
-        viewMode={viewMode}
-        activeScope={filterScope}
-        onViewModeChange={setViewMode}
-        onScopeChange={setFilterScope}
-      />
-
-      {/* 中间列表 */}
-      <section className="flex-1 flex flex-col border-r border-border bg-background min-w-0">
-        {/* 头部 */}
-        <header className="px-5 py-4 border-b border-border/50">
-          <div className="flex items-center justify-between mb-3">
-            <div>
-              <h1 className="text-xl font-bold">{currentViewLabel}</h1>
-              <p className="text-sm text-muted-foreground mt-0.5">
-                {t("todoTaskCount", { count: total })}
-              </p>
-            </div>
-            <Button
-              onClick={handleNew}
-              className="gap-1.5 rounded-xl shadow-sm"
-              size="sm"
-            >
-              <Plus size={16} />
-              {t("todoNewTask")}
-            </Button>
-          </div>
-        </header>
-
-        {/* 筛选栏 */}
-        <TodoFilterBar
-          filterStatus={filterStatus}
-          filterPriority={filterPriority}
-          filterType={filterType}
-          customTypes={customTypes}
-          searchText={searchText}
-          groupMode={groupMode}
-          onStatusChange={setFilterStatus}
-          onPriorityChange={setFilterPriority}
-          onTypeChange={setFilterType}
-          onSearchChange={setSearchText}
-          onGroupModeChange={setGroupMode}
-        />
-
-        {/* 任务列表 */}
-        <div className="flex-1 overflow-y-auto py-2 px-3">
-          {loading && (
-            <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
-              <Loader2 size={16} className="animate-spin" />
-              <span>{t("loading", { ns: "common" })}</span>
-            </div>
-          )}
-
-          {!loading && todos.length === 0 && (
-            <EmptyState
-              icon={ListTodo}
-              title={t("noTasks")}
-              action={{ label: t("clickToCreate"), onClick: handleNew }}
-              className="py-12"
-            />
-          )}
-
-          {/* 分组模式 */}
-          {!loading && groups && (
-            <>
-              {[...groups.entries()].map(([key, groupTodos]) => (
-                <TodoTagGroup
-                  key={key}
-                  tag={key}
-                  label={groupLabelMap?.[key]}
-                  todos={groupTodos}
-                  selectedId={selectedTodo?.id}
-                  onSelect={select}
-                  onToggleStatus={handleToggleStatus}
-                  onDelete={handleDelete}
-                />
-              ))}
-            </>
-          )}
-
-          {/* 平铺模式（可拖拽排序） */}
-          {!loading && !groups && (
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleDragEnd}
-            >
-              <SortableContext
-                items={todos.map((t) => t.id)}
-                strategy={verticalListSortingStrategy}
-              >
-                {todos.map((todo) => (
-                  <SortableTodoListItem
-                    key={todo.id}
-                    todo={todo}
-                    isSelected={selectedTodo?.id === todo.id}
-                    onSelect={() => select(todo)}
-                    onToggleStatus={() => handleToggleStatus(todo)}
-                    onToggleMyDay={() => toggleMyDay(todo.id)}
-                    onDelete={handleDelete}
-                  />
-                ))}
-              </SortableContext>
-            </DndContext>
-          )}
-        </div>
-      </section>
-
-      {/* 右侧编辑器 */}
+      {sidebar}
       <aside
-        className={`shrink-0 bg-card transition-all duration-[var(--dur-fast)] ${
-          showEditor ? "w-[480px]" : "w-0 overflow-hidden"
-        }`}
+        className="h-full min-w-0 flex-1 overflow-hidden"
+        style={{ background: "var(--app-panel-bg)" }}
       >
-        {showEditor ? (
-          <TodoEditor
-            form={editForm}
-            isNew={isCreating}
-            subtasks={selectedTodo?.subtasks ?? []}
-            onChange={setEditForm}
-            onSave={handleSave}
-            onCancel={handleCancel}
-            onDelete={selectedTodo ? () => handleDelete(selectedTodo.id) : undefined}
-            onToggleSubtask={handleToggleSubtask}
-            onDeleteSubtask={handleDeleteSubtask}
-            onAddSubtask={handleAddSubtask}
-          />
-        ) : (
-          <TodoOverview
-            todos={todos}
-            onSelectTodo={select}
-            onCreateNew={handleNew}
-          />
-        )}
+        {content}
       </aside>
     </div>
   );

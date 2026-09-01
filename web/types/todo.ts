@@ -10,6 +10,18 @@ export type TodoStatus = "todo" | "in_progress" | "done";
 /** Todo 优先级 */
 export type TodoPriority = "high" | "medium" | "low";
 
+/** Todo 列表排序方式 */
+export type TodoSortBy = "manual" | "priority" | "due_date" | "updated_at" | "created_at";
+
+/** Todo 工作视图 */
+export type TodoWorkView = "all" | "inbox" | "my_day" | "overdue" | "ai_work";
+
+/**
+ * AI 工作项的一等身份（todo_type 字面量，前后端/skill 三方一致）。
+ * tag `ai-work-item` 保留为过渡兼容：旧数据识别按双口径（todoType 命中或 tags 含该值）。
+ */
+export const AI_WORK_ITEM_TODO_TYPE = "ai-work-item";
+
 /** Todo 作用域 */
 export type TodoScope =
   | "global"
@@ -47,6 +59,29 @@ export interface TodoSubtask {
   title: string;
   completed: boolean;
   sortOrder: number;
+  createdAt: string;
+}
+
+/** Todo 操作记录 */
+export interface TodoActivity {
+  id: string;
+  todoId: string;
+  action: string;
+  detail?: string;
+  createdAt: string;
+}
+
+/** 可保存的列表筛选 */
+export interface TodoSavedFilter {
+  id: string;
+  name: string;
+  workView: TodoWorkView;
+  status: TodoStatus | null;
+  scope: TodoScope | null;
+  priority: TodoPriority | null;
+  todoType: string | null;
+  search: string;
+  sortBy: TodoSortBy;
   createdAt: string;
 }
 
@@ -95,6 +130,10 @@ export interface TodoQuery {
   offset?: number;
   myDay?: boolean;
   todoType?: string;
+  /** 排除指定 todo_type（NULL/空串视为不等，即旧数据仍返回） */
+  excludeTodoType?: string;
+  inbox?: boolean;
+  overdue?: boolean;
 }
 
 /** Todo 查询结果 */
@@ -111,4 +150,6 @@ export interface TodoStats {
   byScope: Record<string, number>;
   byPriority: Record<string, number>;
   overdue: number;
+  inbox?: number;
+  myDay?: number;
 }

@@ -100,10 +100,31 @@
   "TERMINAL_NOT_FOUND": "终端会话不存在",
   "LAUNCH_TIMEOUT": "终端启动超时，后台启动已取消；请稍后重试。",
   "LAUNCH_CANCELLED": "终端在启动完成前已被取消。",
+  "TERMINAL_PATH_INVALID": "终端路径无效",
+  "TERMINAL_PATH_OUTSIDE_ROOT": "该路径不在终端项目内",
+  "TERMINAL_PATH_CONTEXT_UNAVAILABLE": "终端会话已不可用",
+  "TERMINAL_PATH_UNAVAILABLE": "该路径已不可用",
+  "TERMINAL_PATH_REMOTE_UNSUPPORTED": "无法在本机打开远程终端路径",
+  "TERMINAL_PATH_TYPE_UNSUPPORTED": "不支持该路径类型",
+  "TERMINAL_PATH_ACTION_UNSUPPORTED": "所选路径不支持此操作",
+  "TERMINAL_PATH_ACTION_FAILED": "桌面路径操作失败",
+  "TERMINAL_PATH_RESOLVE_TIMEOUT": "检查终端路径超时",
+  "TERMINAL_PATH_ACTION_TIMEOUT": "终端路径操作超时",
+  "TERMINAL_LINK_SCHEME_UNSUPPORTED": "不支持该终端链接类型",
 
   "FILE_TRAVERSAL": "文件路径包含非法的 '..' 分量: {{path}}",
   "DIR_ALREADY_EXISTS": "目标目录已存在",
 
   "SSH_IDENTITY_FILE_INVALID": "SSH 密钥文件路径无效",
-  "SSH_PORT_INVALID": "SSH 端口号必须大于 0"
+  "SSH_PORT_INVALID": "SSH 端口号必须大于 0",
+  "QUEUE_FULL": "此任务队列已达到 100 项上限",
+  "QUEUE_ITEM_INVALID": "排队任务为空或超过限制",
+  "QUEUE_ITEM_NOT_FOUND": "排队任务已不存在",
+  "IMAGE_REF_INVALID": "暂存图片已失效",
+  "IMAGE_STAGE_FAILED": "无法暂存剪贴板图片",
+  "SESSION_NOT_FOUND": "终端会话已不存在",
+  "SESSION_NOT_WRITABLE": "CC-Panes 当前没有终端写入权",
+  "UNATTENDED_UNSUPPORTED": "此 CLI 会话不支持无人值守审批",
+  "SUBMIT_FAILED": "任务发送失败，仍保留在队首",
+  "DELIVERY_UNKNOWN": "无法确认是否送达，请检查终端后再重试"
 }

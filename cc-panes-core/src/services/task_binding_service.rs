@@ -73,6 +73,7 @@ impl TaskBindingService {
             completion_summary: None,
             exit_code: None,
             sort_order: 0,
+            worker_kind: clean_optional(req.worker_kind),
             metadata: req.metadata,
             created_at: now.clone(),
             updated_at: now,
@@ -93,6 +94,61 @@ impl TaskBindingService {
     /// 根据 session_id 查找
     pub fn find_by_session_id(&self, session_id: &str) -> AppResult<Option<TaskBinding>> {
         Ok(self.repo.find_by_session_id(session_id)?)
+    }
+
+    /// Persist the terminal lifecycle outcome for the TaskBinding that owns a session.
+    ///
+    /// A worker that has already reported a completed result with a non-empty
+    /// summary keeps that result. Every other active or incomplete binding is
+    /// failed when its terminal disappears, without fabricating progress.
+    /// This runs in the backend so terminal state remains durable while the
+    /// WebView is reloading or unavailable.
+    pub fn record_terminal_exit(
+        &self,
+        session_id: &str,
+        exit_code: i32,
+    ) -> AppResult<Option<TaskBinding>> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+
+        let _guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = self.repo.find_by_session_id(session_id)? else {
+            return Ok(None);
+        };
+
+        let completed_by_worker = existing.status == TaskBindingStatus::Completed
+            && existing
+                .completion_summary
+                .as_deref()
+                .is_some_and(|summary| !summary.trim().is_empty());
+        let status = (!completed_by_worker && existing.status != TaskBindingStatus::Failed)
+            .then_some(TaskBindingStatus::Failed);
+        // `session-killed` has no process status and uses -1 as a sentinel.
+        // It may arrive after the real `terminal-exit`; never let that
+        // unknown value erase a code that was already observed.
+        let should_update_exit_code = match existing.exit_code {
+            Some(current) if exit_code == -1 && current != -1 => false,
+            Some(current) => current != exit_code,
+            None => true,
+        };
+        let exit_code = should_update_exit_code.then_some(exit_code);
+
+        if status.is_none() && exit_code.is_none() {
+            return Ok(Some(existing));
+        }
+
+        let binding = self.update_with_emit(
+            &existing.id,
+            UpdateTaskBindingRequest {
+                status,
+                exit_code,
+                ..Default::default()
+            },
+            true,
+        )?;
+        Ok(Some(binding))
     }
 
     /// 更新 TaskBinding
@@ -316,6 +372,7 @@ impl TaskBindingService {
                 project_path,
                 workspace_name: req.workspace_name,
                 cli_tool: req.cli_tool.or_else(|| Some("claude".to_string())),
+                worker_kind: None,
                 metadata: req.metadata,
             },
             false,
@@ -349,6 +406,7 @@ impl TaskBindingService {
         let normalized_plan_path = normalize_plan_path(&plan_path);
         let cli_tool = clean_optional(req.cli_tool).unwrap_or_else(|| "codex".to_string());
         let title = req.title.unwrap_or_else(|| format!("Worker: {}", cli_tool));
+        let worker_kind = normalize_worker_kind(req.worker_kind);
 
         if let Some(existing) = self.repo.find_worker_for_registration(
             &leader.id,
@@ -369,6 +427,7 @@ impl TaskBindingService {
                     pane_id: req.pane_id,
                     tab_id: req.tab_id,
                     status: Some(TaskBindingStatus::Running),
+                    worker_kind: worker_kind.clone(),
                     metadata: req.metadata,
                     ..Default::default()
                 },
@@ -395,6 +454,7 @@ impl TaskBindingService {
                 project_path: req.project_path,
                 workspace_name: req.workspace_name,
                 cli_tool: Some(cli_tool),
+                worker_kind,
                 metadata: req.metadata,
             },
             false,
@@ -612,6 +672,7 @@ fn entry_from_binding(
         cli_tool: binding.cli_tool,
         status: binding.status,
         progress: binding.progress,
+        worker_kind: binding.worker_kind,
         session_id: binding.session_id,
         resume_id: binding.resume_id,
         pane_id: binding.pane_id,
@@ -632,6 +693,17 @@ fn clean_optional(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// worker_kind 值域校验：只接受 "reviewer"，其它非空值按 None 处理并记 warn（协议宽容，不 hard fail）。
+fn normalize_worker_kind(value: Option<String>) -> Option<String> {
+    let value = clean_optional(value)?;
+    if value == "reviewer" {
+        Some(value)
+    } else {
+        warn!(worker_kind = %value, "Unknown workerKind value, treating as unset");
+        None
+    }
 }
 
 fn task_binding_patch_to_update_request(
@@ -661,7 +733,7 @@ fn task_binding_patch_to_update_request(
                 request_object.insert(key.clone(), value.clone());
             }
             "role" | "parentId" | "planPath" | "normalizedPlanPath" | "resumeId" | "sessionId"
-            | "paneId" | "tabId" => {
+            | "paneId" | "tabId" | "workerKind" => {
                 warn!(field = %key, "Dropping protected TaskBinding patch field");
             }
             _ => {
@@ -779,6 +851,180 @@ mod tests {
         TaskBindingService::new(Arc::new(TaskBindingRepository::new(db)))
     }
 
+    fn session_binding(
+        service: &TaskBindingService,
+        session_id: &str,
+        status: TaskBindingStatus,
+        completion_summary: Option<&str>,
+        exit_code: Option<i32>,
+    ) -> TaskBinding {
+        let created = service
+            .create(CreateTaskBindingRequest {
+                title: "Session task".into(),
+                role: Some(TaskBindingRole::Task),
+                parent_id: None,
+                plan_path: None,
+                normalized_plan_path: None,
+                prompt: Some("implement".into()),
+                session_id: Some(session_id.into()),
+                resume_id: None,
+                pane_id: None,
+                tab_id: None,
+                todo_id: None,
+                project_path: "D:/repo".into(),
+                workspace_name: None,
+                cli_tool: Some("codex".into()),
+                worker_kind: None,
+                metadata: None,
+            })
+            .expect("create binding");
+        service
+            .update(
+                &created.id,
+                UpdateTaskBindingRequest {
+                    status: Some(status),
+                    completion_summary: completion_summary.map(str::to_string),
+                    exit_code,
+                    ..Default::default()
+                },
+            )
+            .expect("set binding state")
+    }
+
+    #[test]
+    fn record_terminal_exit_fails_an_unreported_task_without_changing_progress() {
+        let service = service();
+        let binding = session_binding(
+            &service,
+            "session-running",
+            TaskBindingStatus::Running,
+            None,
+            None,
+        );
+
+        let updated = service
+            .record_terminal_exit("session-running", 23)
+            .expect("record exit")
+            .expect("binding should exist");
+
+        assert_eq!(updated.id, binding.id);
+        assert_eq!(updated.status, TaskBindingStatus::Failed);
+        assert_eq!(updated.exit_code, Some(23));
+        assert_eq!(updated.progress, 0);
+        assert_eq!(updated.completion_summary, None);
+    }
+
+    #[test]
+    fn record_terminal_exit_preserves_a_reported_completion() {
+        let service = service();
+        let binding = session_binding(
+            &service,
+            "session-completed",
+            TaskBindingStatus::Completed,
+            Some("implementation and tests complete"),
+            None,
+        );
+
+        let updated = service
+            .record_terminal_exit("session-completed", 0)
+            .expect("record exit")
+            .expect("binding should exist");
+
+        assert_eq!(updated.id, binding.id);
+        assert_eq!(updated.status, TaskBindingStatus::Completed);
+        assert_eq!(
+            updated.completion_summary.as_deref(),
+            Some("implementation and tests complete")
+        );
+        assert_eq!(updated.exit_code, Some(0));
+    }
+
+    #[test]
+    fn record_terminal_exit_rejects_an_unreported_completed_state() {
+        let service = service();
+        session_binding(
+            &service,
+            "session-empty-completion",
+            TaskBindingStatus::Completed,
+            Some("   "),
+            None,
+        );
+
+        let updated = service
+            .record_terminal_exit("session-empty-completion", 0)
+            .expect("record exit")
+            .expect("binding should exist");
+
+        assert_eq!(updated.status, TaskBindingStatus::Failed);
+        assert_eq!(updated.exit_code, Some(0));
+    }
+
+    #[test]
+    fn record_terminal_exit_ignores_unknown_or_blank_sessions() {
+        let service = service();
+
+        assert!(service
+            .record_terminal_exit("missing-session", -1)
+            .expect("unknown session is valid")
+            .is_none());
+        assert!(service
+            .record_terminal_exit("   ", -1)
+            .expect("blank session is valid")
+            .is_none());
+    }
+
+    #[test]
+    fn record_terminal_exit_does_not_replace_known_code_with_unknown_sentinel() {
+        {
+            let service = service();
+            session_binding(
+                &service,
+                "session-exit-order",
+                TaskBindingStatus::Running,
+                None,
+                None,
+            );
+
+            let first = service
+                .record_terminal_exit("session-exit-order", 7)
+                .expect("record real exit")
+                .expect("binding should exist");
+            assert_eq!(first.exit_code, Some(7));
+
+            let second = service
+                .record_terminal_exit("session-exit-order", -1)
+                .expect("record late kill")
+                .expect("binding should exist");
+            assert_eq!(second.status, TaskBindingStatus::Failed);
+            assert_eq!(second.exit_code, Some(7));
+        }
+
+        let service2 = service();
+        session_binding(
+            &service2,
+            "session-kill-first",
+            TaskBindingStatus::Running,
+            None,
+            None,
+        );
+        assert_eq!(
+            service2
+                .record_terminal_exit("session-kill-first", -1)
+                .expect("record kill")
+                .expect("binding should exist")
+                .exit_code,
+            Some(-1)
+        );
+        assert_eq!(
+            service2
+                .record_terminal_exit("session-kill-first", 9)
+                .expect("record real exit")
+                .expect("binding should exist")
+                .exit_code,
+            Some(9)
+        );
+    }
+
     #[test]
     fn test_normalize_plan_path_unifies_windows_and_wsl_drive_paths() {
         assert_eq!(
@@ -872,6 +1118,7 @@ mod tests {
             tab_id: None,
             workspace_name: None,
             cli_tool: None,
+            worker_kind: None,
             metadata: None,
         });
 
@@ -897,6 +1144,7 @@ mod tests {
                 project_path: "D:/repo".into(),
                 workspace_name: None,
                 cli_tool: Some("codex".into()),
+                worker_kind: None,
                 metadata: Some(serde_json::json!({
                     "monitorMode": "worker_report",
                     "ui": {
@@ -946,6 +1194,7 @@ mod tests {
                 project_path: "D:/repo".into(),
                 workspace_name: None,
                 cli_tool: Some("codex".into()),
+                worker_kind: None,
                 metadata: Some(serde_json::json!({ "ui": { "muted": false } })),
             })
             .expect("create");
@@ -1012,6 +1261,7 @@ mod tests {
                 project_path: "D:/repo".into(),
                 workspace_name: None,
                 cli_tool: Some("claude".into()),
+                worker_kind: None,
                 metadata: Some(serde_json::json!({ "kept": true })),
             })
             .expect("create");
@@ -1066,6 +1316,7 @@ mod tests {
                 tab_id: Some("tab-worker".into()),
                 workspace_name: None,
                 cli_tool: None,
+                worker_kind: None,
                 metadata: None,
             })
             .expect("worker");
@@ -1090,5 +1341,93 @@ mod tests {
         assert_eq!(reconciled_worker.status, TaskBindingStatus::Waiting);
         assert_eq!(reconciled_worker.pane_id.as_deref(), Some("pane-worker"));
         assert!(!reconciled_worker.is_live);
+    }
+
+    fn register_test_leader(service: &TaskBindingService) -> TaskBinding {
+        service
+            .register_plan_leader(RegisterPlanLeaderRequest {
+                plan_path: "D:/repo/.claude/plans/plan.md".into(),
+                project_path: "D:/repo".into(),
+                title: None,
+                prompt: None,
+                session_id: Some("pty-leader".into()),
+                resume_id: None,
+                pane_id: None,
+                tab_id: None,
+                workspace_name: None,
+                cli_tool: None,
+                metadata: None,
+            })
+            .expect("leader")
+    }
+
+    fn worker_request(
+        leader_id: &str,
+        session_id: &str,
+        worker_kind: Option<&str>,
+    ) -> RegisterPlanWorkerRequest {
+        RegisterPlanWorkerRequest {
+            leader_id: Some(leader_id.to_string()),
+            plan_path: None,
+            session_id: session_id.to_string(),
+            project_path: "D:/repo".into(),
+            title: None,
+            prompt: None,
+            resume_id: None,
+            pane_id: None,
+            tab_id: None,
+            workspace_name: None,
+            cli_tool: None,
+            worker_kind: worker_kind.map(str::to_string),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn test_register_worker_kind_reviewer_visible_without_verbose() {
+        let service = service();
+        let leader = register_test_leader(&service);
+        let worker = service
+            .register_plan_worker(worker_request(&leader.id, "pty-reviewer", Some("reviewer")))
+            .expect("register reviewer");
+        assert_eq!(worker.worker_kind.as_deref(), Some("reviewer"));
+
+        let collaboration = service
+            .get_plan_collaboration(
+                PlanCollaborationKey {
+                    leader_id: Some(leader.id),
+                    plan_path: None,
+                    normalized_plan_path: None,
+                },
+                false,
+            )
+            .expect("collaboration");
+        let entry = collaboration
+            .workers
+            .iter()
+            .find(|item| item.id == worker.id)
+            .expect("worker entry");
+        // 常驻投影：verbose=false 也能看到 workerKind。
+        assert_eq!(entry.worker_kind.as_deref(), Some("reviewer"));
+    }
+
+    #[test]
+    fn test_register_worker_kind_defaults_to_none() {
+        let service = service();
+        let leader = register_test_leader(&service);
+        let worker = service
+            .register_plan_worker(worker_request(&leader.id, "pty-plain", None))
+            .expect("register worker");
+        assert_eq!(worker.worker_kind, None);
+    }
+
+    #[test]
+    fn test_register_worker_kind_unknown_value_falls_back_to_none() {
+        let service = service();
+        let leader = register_test_leader(&service);
+        let worker = service
+            .register_plan_worker(worker_request(&leader.id, "pty-odd", Some("auditor")))
+            .expect("register worker");
+        assert_eq!(worker.worker_kind, None);
     }
 }

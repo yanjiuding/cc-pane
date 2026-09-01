@@ -10,18 +10,27 @@ vi.mock("@/services", () => ({
     get: vi.fn(),
     delete: vi.fn(),
     reorder: vi.fn(),
+    batchUpdateStatus: vi.fn(),
     toggleMyDay: vi.fn(),
     stats: vi.fn(),
+    listActivities: vi.fn(),
     addSubtask: vi.fn(),
     toggleSubtask: vi.fn(),
     deleteSubtask: vi.fn(),
   },
+  taskBindingService: {
+    query: vi.fn(),
+  },
 }));
 
-import { todoService } from "@/services";
+import { taskBindingService, todoService } from "@/services";
 import { useTodoStore } from "./useTodoStore";
 
 const mockTodo = todoService as unknown as Record<
+  string,
+  ReturnType<typeof vi.fn>
+>;
+const mockBinding = taskBindingService as unknown as Record<
   string,
   ReturnType<typeof vi.fn>
 >;
@@ -54,6 +63,7 @@ describe("useTodoStore", () => {
     localStorage.clear();
     // 默认 query 返回空结果，避免 fire-and-forget loadList 抛未处理拒绝
     mockTodo.query.mockResolvedValue(emptyResult());
+    mockBinding.query.mockResolvedValue({ items: [], total: 0, hasMore: false });
     useTodoStore.setState({
       todos: [],
       total: 0,
@@ -70,6 +80,10 @@ describe("useTodoStore", () => {
       contextScope: null,
       contextScopeRef: null,
       stats: null,
+      activities: [],
+      activitiesLoading: false,
+      savedFilters: [],
+      dispatchInfoByTodoId: {},
     });
   });
 
@@ -137,6 +151,85 @@ describe("useTodoStore", () => {
       expect(mockTodo.query).toHaveBeenCalledWith(
         expect.objectContaining({ myDay: true }),
       );
+    });
+
+    it("收件箱和逾期视图应传递对应查询条件", async () => {
+      useTodoStore.setState({ viewMode: "inbox" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenLastCalledWith(expect.objectContaining({ inbox: true }));
+
+      useTodoStore.setState({ viewMode: "overdue" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenLastCalledWith(expect.objectContaining({ overdue: true }));
+    });
+
+    it("ai_work 视图应强制按 todoType=ai-work-item 精确取数", async () => {
+      useTodoStore.setState({ viewMode: "ai_work", filterType: "bug" });
+
+      await useTodoStore.getState().loadList();
+
+      expect(mockTodo.query).toHaveBeenCalledWith(
+        expect.objectContaining({ todoType: "ai-work-item", excludeTodoType: undefined }),
+      );
+    });
+
+    it("所有任务与收件箱视图应默认排除 ai-work-item", async () => {
+      useTodoStore.setState({ viewMode: "all" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenLastCalledWith(
+        expect.objectContaining({ excludeTodoType: "ai-work-item" }),
+      );
+
+      useTodoStore.setState({ viewMode: "inbox" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenLastCalledWith(
+        expect.objectContaining({ inbox: true, excludeTodoType: "ai-work-item" }),
+      );
+    });
+
+    it("my_day / overdue 视图不应携带 excludeTodoType", async () => {
+      useTodoStore.setState({ viewMode: "my_day" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenLastCalledWith(
+        expect.objectContaining({ excludeTodoType: undefined }),
+      );
+    });
+
+    it("ai_work 视图加载后应反查 binding 构建派工映射", async () => {
+      useTodoStore.setState({ viewMode: "ai_work" });
+      mockBinding.query.mockResolvedValue({
+        items: [
+          {
+            id: "b1",
+            sessionId: "sess-abcdef",
+            status: "running",
+            metadata: { todoIds: ["td-1", "td-2"] },
+          },
+          { id: "b2", status: "pending", metadata: { todoIds: ["td-3"] } },
+          { id: "b3", status: "completed", metadata: { other: true } },
+          { id: "b4", status: "completed", metadata: null },
+        ],
+        total: 4,
+        hasMore: false,
+      });
+
+      await useTodoStore.getState().loadList();
+      await vi.waitFor(() => {
+        expect(Object.keys(useTodoStore.getState().dispatchInfoByTodoId)).toHaveLength(3);
+      });
+
+      const map = useTodoStore.getState().dispatchInfoByTodoId;
+      expect(map["td-1"]).toEqual({ bindingId: "b1", sessionId: "sess-abcdef", status: "running" });
+      expect(map["td-2"]).toEqual({ bindingId: "b1", sessionId: "sess-abcdef", status: "running" });
+      expect(map["td-3"]).toEqual({ bindingId: "b2", sessionId: undefined, status: "pending" });
+    });
+
+    it("非 ai_work 视图不应触发 binding 反查", async () => {
+      useTodoStore.setState({ viewMode: "all" });
+
+      await useTodoStore.getState().loadList();
+
+      expect(mockBinding.query).not.toHaveBeenCalled();
     });
 
     it("加载失败时应重置 loading 并向上抛出", async () => {
@@ -335,6 +428,63 @@ describe("useTodoStore", () => {
       expect(useTodoStore.getState().viewMode).toBe("my_day");
       expect(mockTodo.query).toHaveBeenCalled();
     });
+
+    it("支持收件箱和逾期工作视图", () => {
+      useTodoStore.getState().setViewMode("inbox");
+      expect(useTodoStore.getState().viewMode).toBe("inbox");
+
+      useTodoStore.getState().setViewMode("overdue");
+      expect(useTodoStore.getState().viewMode).toBe("overdue");
+    });
+  });
+
+  describe("保存筛选", () => {
+    it("保存并恢复当前筛选条件", () => {
+      useTodoStore.setState({
+        viewMode: "inbox",
+        filterStatus: "todo",
+        filterPriority: "high",
+        filterType: "bug",
+        searchText: "登录",
+        sortBy: "priority",
+      });
+
+      useTodoStore.getState().saveCurrentFilter("待处理缺陷");
+      const filter = useTodoStore.getState().savedFilters[0];
+      expect(filter.name).toBe("待处理缺陷");
+      expect(filter.workView).toBe("inbox");
+
+      useTodoStore.setState({ viewMode: "all", filterStatus: null, filterPriority: null, filterType: null, sortBy: "manual" });
+      useTodoStore.getState().applySavedFilter(filter);
+      expect(useTodoStore.getState()).toMatchObject({
+        viewMode: "inbox",
+        filterStatus: "todo",
+        filterPriority: "high",
+        filterType: "bug",
+        searchText: "登录",
+        sortBy: "priority",
+      });
+    });
+
+    it("可删除已保存筛选", () => {
+      useTodoStore.getState().saveCurrentFilter("临时视图");
+      const id = useTodoStore.getState().savedFilters[0].id;
+      useTodoStore.getState().removeSavedFilter(id);
+      expect(useTodoStore.getState().savedFilters).toEqual([]);
+    });
+  });
+
+  describe("活动记录", () => {
+    it("加载指定任务的活动记录", async () => {
+      const activities = [{ id: "a1", todoId: "t1", action: "created", createdAt: "2024-01-01T00:00:00Z" }];
+      mockTodo.listActivities.mockResolvedValue(activities);
+
+      await useTodoStore.getState().loadActivities("t1");
+
+      expect(mockTodo.listActivities).toHaveBeenCalledWith("t1");
+      expect(useTodoStore.getState().activities).toEqual(activities);
+      expect(useTodoStore.getState().activitiesLoading).toBe(false);
+    });
   });
 
   describe("toggleMyDay", () => {
@@ -448,6 +598,45 @@ describe("useTodoStore", () => {
 
       expect(mockTodo.deleteSubtask).toHaveBeenCalledWith("s1");
       expect(useTodoStore.getState().selectedTodo).toEqual(updated);
+    });
+  });
+
+  describe("new list controls", () => {
+    it("user-selected all scope does not inherit the entry scope ref", async () => {
+      useTodoStore.setState({
+        contextScope: "workspace",
+        contextScopeRef: "ws-a",
+        filterScope: null,
+        scopeSelectionExplicit: true,
+      });
+
+      await useTodoStore.getState().loadList();
+
+      expect(mockTodo.query).toHaveBeenCalledWith(
+        expect.objectContaining({ scope: undefined, scopeRef: undefined }),
+      );
+    });
+
+    it("passes the selected sort and omits manual sort", async () => {
+      useTodoStore.setState({ sortBy: "priority" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenCalledWith(expect.objectContaining({ sortBy: "priority" }));
+
+      mockTodo.query.mockClear();
+      useTodoStore.setState({ sortBy: "manual" });
+      await useTodoStore.getState().loadList();
+      expect(mockTodo.query).toHaveBeenCalledWith(expect.objectContaining({ sortBy: undefined }));
+    });
+
+    it("batch updates status and clears the selection", async () => {
+      mockTodo.batchUpdateStatus.mockResolvedValue(2);
+      useTodoStore.setState({ selectedIds: ["a", "b"] });
+
+      await useTodoStore.getState().batchUpdateStatus(["a", "b"], "done");
+
+      expect(mockTodo.batchUpdateStatus).toHaveBeenCalledWith(["a", "b"], "done");
+      expect(useTodoStore.getState().selectedIds).toEqual([]);
+      expect(mockTodo.query).toHaveBeenCalled();
     });
   });
 

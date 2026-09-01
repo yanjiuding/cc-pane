@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import type { AppSettings } from "@/types";
 import { useSettingsStore } from "@/stores";
 import { DEFAULT_CCCHAN_SETTINGS, useCCChanStore } from "@/stores/useCCChanStore";
+import { useBrowserWebviewOverlayStore } from "@/stores/useBrowserWebviewOverlayStore";
 import SettingsPanel from "./SettingsPanel";
 
 vi.mock("sonner", () => ({
@@ -31,7 +32,11 @@ vi.mock("./settings/NotificationSection", () => ({
   default: () => <div data-testid="notification-section" />,
 }));
 vi.mock("./settings/ProviderSection", () => ({
-  default: () => <div data-testid="provider-section" />,
+  default: ({ view, onDirtyChange }: { view: string; onDirtyChange?: (dirty: boolean) => void }) => (
+    <div data-testid="provider-section" data-view={view}>
+      <button type="button" onClick={() => onDirtyChange?.(true)}>mark-provider-settings-dirty</button>
+    </div>
+  ),
 }));
 vi.mock("./settings/ProxySection", () => ({
   default: () => <div data-testid="proxy-section" />,
@@ -53,6 +58,9 @@ vi.mock("./settings/ScreenshotSection", () => ({
 }));
 vi.mock("./settings/SharedMcpSection", () => ({
   default: () => <div data-testid="shared-mcp-section" />,
+}));
+vi.mock("@/components/resources/GlobalSkillsPanel", () => ({
+  default: () => <div data-testid="skills-section" />,
 }));
 vi.mock("./settings/VoiceSection", () => ({
   default: () => <div data-testid="voice-section" />,
@@ -106,6 +114,7 @@ describe("SettingsPanel", () => {
   }));
 
   beforeEach(() => {
+    useBrowserWebviewOverlayStore.setState({ blockers: new Set() });
     useSettingsStore.setState({
       settings: makeSettings(),
       saveSettings,
@@ -115,6 +124,7 @@ describe("SettingsPanel", () => {
   });
 
   afterEach(() => {
+    useBrowserWebviewOverlayStore.setState({ blockers: new Set() });
     generalSectionProps = null;
     vi.clearAllMocks();
   });
@@ -127,44 +137,158 @@ describe("SettingsPanel", () => {
     expect(screen.queryByTestId("terminal-section")).not.toBeInTheDocument();
   });
 
+  it("uses a viewport-relative, resizable modal and independent navigation pages", () => {
+    render(<SettingsPanel open onOpenChange={vi.fn()} />);
+
+    const dialog = screen.getByTestId("settings-dialog");
+    expect(dialog).toHaveStyle({
+      width: "88vw",
+      height: "82vh",
+      maxWidth: "calc(100vw - 2rem)",
+      maxHeight: "calc(100vh - 2rem)",
+      containerType: "inline-size",
+      "--settings-sidebar-width": "clamp(10rem, 18cqw, 18rem)",
+      "--settings-content-gutter": "clamp(1rem, 2cqw, 2rem)",
+    });
+    expect(dialog).toHaveClass("resize");
+    expect(screen.getByTestId("settings-dialog-header")).toHaveStyle({
+      gridTemplateColumns: "calc(var(--settings-sidebar-width) + var(--settings-content-gutter) - var(--settings-chrome-gutter)) minmax(0, 1fr) auto",
+    });
+    expect(screen.getByTestId("settings-content-container")).toHaveStyle({
+      paddingInline: "var(--settings-content-gutter)",
+    });
+    expect(screen.getByRole("navigation", { name: tSettings("navigation") })).toHaveClass("w-[var(--settings-sidebar-width)]");
+    expect(dialog).not.toHaveClass("!h-screen", "!w-screen", "!rounded-none");
+
+    for (const group of ["application", "services"] as const) {
+      expect(screen.getByText(tSettings(`groups.${group}`))).toBeInTheDocument();
+    }
+    for (const page of ["general", "terminal", "aiTools", "system", "usageStats", "about"] as const) {
+      expect(screen.getByRole("button", { name: tSettings(`pages.${page}.title`) })).toBeInTheDocument();
+    }
+    expect(screen.getByRole("button", { name: tSettings("setupGuide.title") })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: tSettings("experimental.title") })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: tSettings("pages.general.title") })).not.toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: tSettings("paneNavigation") })).toBeInTheDocument();
+    expect(screen.getByText("CC-Panes")).toBeInTheDocument();
+  });
+
+  it("blocks native browser webviews while the settings dialog is open", async () => {
+    const view = render(<SettingsPanel open onOpenChange={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(useBrowserWebviewOverlayStore.getState().blockers).toContain("settings-panel");
+    });
+
+    view.rerender(<SettingsPanel open={false} onOpenChange={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(useBrowserWebviewOverlayStore.getState().blockers).not.toContain("settings-panel");
+    });
+  });
+
   it("syncs the draft from the stored settings when opened", async () => {
     render(<SettingsPanel open onOpenChange={vi.fn()} />);
 
     await waitFor(() => expect(generalSectionProps?.value).toEqual(makeSettings().general));
   });
 
-  it("switches sections via the left navigation", async () => {
+  it("switches consolidated pages and their secondary sections", async () => {
     const user = userEvent.setup();
     render(<SettingsPanel open onOpenChange={vi.fn()} />);
 
-    await user.click(screen.getByRole("button", { name: tSettings("terminal") }));
+    await user.click(screen.getByRole("button", { name: tSettings("pages.terminal.title") }));
     expect(await screen.findByTestId("terminal-section")).toBeInTheDocument();
     expect(screen.queryByTestId("general-section")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: tSettings("sharedMcp.title") }));
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
+    await user.click(screen.getByRole("tab", { name: tSettings("sharedMcp.title") }));
     expect(await screen.findByTestId("shared-mcp-section")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: tSettings("skills") }));
+    const skillsSection = await screen.findByTestId("skills-section");
+    expect(skillsSection).toBeInTheDocument();
+    expect(skillsSection.closest('[data-settings-section="skills-root"]')).toHaveClass("h-full", "min-h-0");
   });
 
   it("lets full-height settings panes constrain their internal scroll areas", async () => {
     const user = userEvent.setup();
     render(<SettingsPanel open onOpenChange={vi.fn()} />);
 
-    await user.click(screen.getByRole("button", { name: tSettings("provider") }));
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
 
     const providerSection = await screen.findByTestId("provider-section");
     const paneRoot = providerSection.closest('[data-settings-section="provider-root"]');
     expect(paneRoot).toHaveClass("h-full", "min-h-0");
   });
 
+  it("keeps launch profiles and provider credentials as separate AI tools panes", async () => {
+    const user = userEvent.setup();
+    render(<SettingsPanel open onOpenChange={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
+    expect(await screen.findByTestId("provider-section")).toHaveAttribute("data-view", "profiles");
+
+    await user.click(screen.getByRole("tab", { name: tSettings("providerCredentialsTab") }));
+    expect(await screen.findByTestId("provider-section")).toHaveAttribute("data-view", "providers");
+  });
+
+  it("asks before leaving a settings pane with unsaved provider changes", async () => {
+    const user = userEvent.setup();
+    render(<SettingsPanel open onOpenChange={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
+    await user.click(await screen.findByRole("button", { name: "mark-provider-settings-dirty" }));
+    await user.click(screen.getByRole("button", { name: tSettings("pages.general.title") }));
+
+    expect(screen.getByTestId("provider-section")).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: i18n.t("unsavedChangesTitle", { ns: "common" }) })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: i18n.t("discardChanges", { ns: "common" }) }));
+    expect(await screen.findByTestId("general-section")).toBeInTheDocument();
+  });
+
+  it("keeps settings open until unsaved provider changes are discarded", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    render(<SettingsPanel open onOpenChange={onOpenChange} />);
+
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
+    await user.click(await screen.findByRole("button", { name: "mark-provider-settings-dirty" }));
+    await user.click(screen.getAllByRole("button", { name: i18n.t("close") }).slice(-1)[0]!);
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(await screen.findByRole("dialog", { name: i18n.t("unsavedChangesTitle", { ns: "common" }) })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: i18n.t("discardChanges", { ns: "common" }) }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("dismisses an unsaved provider prompt when settings closes externally", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    const view = render(<SettingsPanel open onOpenChange={onOpenChange} />);
+
+    await user.click(screen.getByRole("button", { name: tSettings("pages.aiTools.title") }));
+    await user.click(await screen.findByRole("button", { name: "mark-provider-settings-dirty" }));
+    await user.click(screen.getAllByRole("button", { name: i18n.t("close") }).slice(-1)[0]!);
+    expect(await screen.findByRole("dialog", { name: i18n.t("unsavedChangesTitle", { ns: "common" }) })).toBeVisible();
+
+    view.rerender(<SettingsPanel open={false} onOpenChange={onOpenChange} />);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: i18n.t("unsavedChangesTitle", { ns: "common" }) })).not.toBeInTheDocument();
+    });
+  });
+
   it("opens the registry-backed module settings pane", async () => {
     const user = userEvent.setup();
     render(<SettingsPanel open onOpenChange={vi.fn()} />);
 
-    await user.click(screen.getByRole("button", { name: tSettings("modules.title") }));
+    await user.click(screen.getByRole("tab", { name: tSettings("modules.title") }));
 
     expect(await screen.findByTestId("module-setting-ssh")).toBeInTheDocument();
-    // 行数随模块注册表演化，动态断言防漂移（aiPanel 加入后曾因写死 4 而回归）
-    expect(screen.getAllByTestId(/^module-setting-/)).toHaveLength(MODULE_REGISTRY.length);
+    const configurableModuleCount = MODULE_REGISTRY.filter((module) => module.configurable !== false).length;
+    expect(screen.getAllByTestId(/^module-setting-/)).toHaveLength(configurableModuleCount);
   });
 
   it("opens the persistent setup guide from the settings navigation", async () => {
@@ -177,10 +301,22 @@ describe("SettingsPanel", () => {
     expect(screen.queryByTestId("general-section")).not.toBeInTheDocument();
   });
 
-  it("shows the screenshot section on non-mac platforms", () => {
+  it("opens CC-chan as an independent service page", async () => {
+    const user = userEvent.setup();
     render(<SettingsPanel open onOpenChange={vi.fn()} />);
 
-    expect(screen.getByRole("button", { name: tSettings("screenshot") })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: tSettings("ccchanTitle") }));
+
+    expect(await screen.findByTestId("ccchan-section")).toBeInTheDocument();
+    expect(screen.queryByTestId("provider-section")).not.toBeInTheDocument();
+  });
+
+  it("shows the screenshot section on non-mac platforms", async () => {
+    const user = userEvent.setup();
+    render(<SettingsPanel open onOpenChange={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: tSettings("pages.system.title") }));
+    expect(screen.getByRole("tab", { name: tSettings("screenshot") })).toBeInTheDocument();
   });
 
   it("searches the registry and lazily opens the highest-ranked pane", async () => {

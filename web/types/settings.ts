@@ -1,3 +1,5 @@
+import type { ThemeShape } from "@/theme/themeShapes";
+
 /** 应用设置 */
 export interface AppSettings {
   /** 配置语义版本；由后端用于一次性默认值迁移。 */
@@ -19,6 +21,52 @@ export interface AppSettings {
   webAccess: WebAccessSettings;
   orchestrator: OrchestratorSettings;
   wallpaper: WallpaperSettings;
+  im: ImSettings;
+}
+
+/** IM 外推渠道类型（镜像 cc-notify ChannelType） */
+export type ImChannelType =
+  | "webhook"
+  | "telegram"
+  | "dingtalk"
+  | "wecom"
+  | "lark"
+  | "slack";
+
+/** IM 外推事件 kind（与后端 NotificationService kind 同口径） */
+export type ImEventKind = "turn_end" | "waiting_input" | "error" | "session_exited";
+
+/** IM 外推渠道配置（镜像 cc-notify ChannelConfig） */
+export interface ImChannelConfig {
+  id: string;
+  channelType: ImChannelType;
+  name: string;
+  url: string;
+  token: string | null;
+  /** 钉钉加签 / 飞书签名校验 secret */
+  secret: string | null;
+  chatId: string | null;
+  /** 订阅的事件 kind；空数组 = 全部 */
+  events: string[];
+  enabled: boolean;
+}
+
+/** IM 外推通知设置（镜像 cc-panes-core ImSettings）。与桌面通知分离：默认聚焦时也推。 */
+export interface ImSettings {
+  enabled: boolean;
+  pushWhenFocused: boolean;
+  channels: ImChannelConfig[];
+}
+
+/** IM 渠道最近一次发送结果（get_im_bridge_status / im-channel-result 事件载荷） */
+export interface ImChannelStatus {
+  channelId: string;
+  channelName: string;
+  kind: string;
+  ok: boolean;
+  error: string | null;
+  /** RFC3339 */
+  at: string;
 }
 
 /** Local History 全局设置 */
@@ -100,7 +148,10 @@ export interface ProxySettings {
 
 /** 主题设置 */
 export interface ThemeSettings {
+  /** Theme preset id, or the legacy light/dark/system values. */
   mode: string;
+  /** Independent surface shape applied to application chrome and controls. */
+  shape: ThemeShape;
 }
 
 /** 终端设置 */
@@ -117,6 +168,19 @@ export interface TerminalSettings {
   themeMode: TerminalThemeMode;
   /** 终端渲染器: auto 默认优先 WebGL, webgl 强制尝试, dom 诊断降级 */
   rendererMode: TerminalRendererMode;
+  /**
+   * 按 CLI 覆盖终端缓冲模式: cliToolId -> "strip"(剥 alt-screen 保滚动历史) | "native"(原样透传)。
+   * 缺省/无效值走内置默认(claude=strip, 其余=native), 见 terminalBufferMode.ts 与 docs/73 §2.x。
+   */
+  cliBufferModes?: Record<string, string> | null;
+  /** Display the context usage indicator in terminal status surfaces. */
+  showContextUsage: boolean;
+  /** 终端底部状态栏(整条)的开关。关闭后状态栏整段不渲染,把空间让给终端区。 */
+  showStatusBar: boolean;
+  /** Enable backend-owned task queues and show their controls in CLI status bars. */
+  taskQueueEnabled: boolean;
+  /** Show local file and directory paths in terminal output as clickable links. */
+  pathLinksEnabled: boolean;
   /** 用户选择的 Shell ID（如 "pwsh", "cmd"），null 表示自动探测 */
   shell: string | null;
   /** 禁用 ConPTY 输出 sanitize（默认 true） */
@@ -129,6 +193,8 @@ export interface TerminalSettings {
   daemonOrphanTtlMinutes: number;
   /** 禁用 daemon 孤儿会话回收（true = 永不回收）。取代旧的"TTL=0 表示永不过期"语义 */
   daemonOrphanReaperDisabled: boolean;
+  /** 跨端快照覆盖的差集真杀开闸（默认 false = 只打 would-kill 观察日志）。观察期零误报后方可开启 */
+  snapshotApplyKillEnabled: boolean;
   /** 启动时自动认领 daemon 无主会话（严格身份匹配失败时仍会阻断） */
   autoAdoptDaemonSessions: boolean;
   /** 降低会话子进程调度优先级，让 UI 抢得过窗格里的编译任务。默认开启，新会话生效 */
@@ -224,13 +290,19 @@ export interface ScreenshotSettings {
 /** 语音输入设置 */
 export interface VoiceSettings {
   enabled: boolean;
-  provider: "dashscope" | "mimo";
+  provider: "dashscope" | "mimo" | "custom";
   dashscopeApiKey: string;
   region: "cn" | "intl";
   model: string;
   mimoApiKey: string;
   mimoBaseUrl: string;
   mimoModel: string;
+  /** 自定义 OpenAI 兼容 provider（/v1/audio/transcriptions）；apiKey 可空 = 无鉴权本地服务 */
+  customApiKey: string;
+  customBaseUrl: string;
+  customModel: string;
+  /** 录音先转 WAV 再发送（目标服务不支持 WebM 时开启） */
+  customPreferWav: boolean;
   language: string | null;
   enableItn: boolean;
   maxRecordSeconds: number;

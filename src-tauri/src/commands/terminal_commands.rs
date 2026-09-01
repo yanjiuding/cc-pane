@@ -3,13 +3,18 @@ use crate::models::{CreateSessionRequest, ResizeRequest};
 use crate::services::terminal_service;
 use crate::services::terminal_service::{KillReason, SessionOutput};
 use crate::services::{
-    BridgeStats, HistoryWatchManager, LaunchHistoryService, SessionRestoreService,
-    SessionStatusInfo, ShellInfo, TerminalAdoptionSnapshot, TerminalBackend, TerminalBackendKind,
-    TerminalBackendState, TerminalDaemonEventBridge, TerminalService,
+    BridgeStats, CreatedLaunchHistory, HistoryWatchManager, LaunchHistoryService,
+    SessionRestoreService, SessionStatusInfo, ShellInfo, TerminalAdoptionSnapshot,
+    TerminalBackendKind, TerminalBackendState, TerminalDaemonEventBridge, TerminalService,
 };
 use crate::utils::error::AppError;
 use crate::utils::{validate_launch_cwd, validate_ssh_info, AppResult, LaunchRuntime};
 use cc_cli_adapters::{CliToolInfo, CliToolRegistry};
+// 出生凭证落库 / 失败清理已提到 cc-panes-core，由 Tauri 命令、REST、orchestrator
+// launch_task 三条创建路径共用，保证行为（含 fail-closed 语义）一致。
+use cc_panes_core::services::session_provenance_persist::{
+    cleanup_failed_session_persistence, persist_created_session_observation,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +22,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{debug, warn};
 
 const TAURI_CREATE_DEADLINE: Duration = Duration::from_secs(50);
+
+fn launch_project_name(project_path: &str) -> String {
+    let trimmed = project_path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
 
 fn launch_timeout_error(launch_id: Option<&str>, request: &CreateSessionRequest) -> AppError {
     let runtime = if request.ssh.is_some() {
@@ -111,43 +126,6 @@ fn summarize_terminal_input(data: &str) -> serde_json::Value {
     })
 }
 
-fn persist_created_session_observation(
-    backend: &dyn TerminalBackend,
-    session_restore_service: &SessionRestoreService,
-    request: &CreateSessionRequest,
-    session_id: &str,
-    reused_existing: bool,
-) -> AppResult<()> {
-    let provenance = backend
-        .session_provenance(session_id)?
-        .ok_or_else(|| AppError::from("claim-capable daemon omitted session provenance"))?;
-    session_restore_service
-        .save_provenance(&provenance)
-        .map_err(AppError::from)?;
-    if !reused_existing {
-        if let Some(observation) =
-            cc_panes_core::models::SavedSession::from_creation(request, &provenance)
-        {
-            session_restore_service
-                .save_initial_observation(&observation)
-                .map_err(AppError::from)?;
-        }
-    }
-    Ok(())
-}
-
-fn cleanup_failed_session_persistence(
-    backend: &dyn TerminalBackend,
-    session_id: &str,
-    reused_expected_session: bool,
-) -> AppResult<()> {
-    if reused_expected_session {
-        backend.release_session(session_id)
-    } else {
-        backend.kill_with_reason(session_id, KillReason::Unknown)
-    }
-}
-
 /// 创建终端会话
 #[tauri::command]
 pub async fn create_terminal_session(
@@ -196,10 +174,7 @@ pub async fn create_terminal_session(
     }
 
     let project_path = request.project_path.clone();
-    let launch_binding = request
-        .launch_id
-        .clone()
-        .map(|launch_id| (launch_id, request.effective_cli_tool().as_id().to_string()));
+    let launch_binding = request.launch_id.clone();
     let observation_request = request.clone();
     let launch_id_for_timeout = request.launch_id.clone();
     let observation_request_for_timeout = request.clone();
@@ -242,6 +217,7 @@ pub async fn create_terminal_session(
     let session_id = created.session_id;
     let backend = created.backend;
     let reused_existing = created.reused_existing;
+    let resolved_model_id = created.resolved_model_id;
 
     // A claim-capable daemon must issue immutable birth evidence, and it must reach SQLite before
     // the session id is returned to the webview. Otherwise a crash in this window recreates the
@@ -250,11 +226,12 @@ pub async fn create_terminal_session(
         let persist_backend = backend.clone();
         let persist_service = (*session_restore_service).clone();
         let persist_session_id = session_id.clone();
+        let persistence_request = observation_request.clone();
         let persist_result = tauri::async_runtime::spawn_blocking(move || {
             persist_created_session_observation(
                 persist_backend.as_ref(),
                 persist_service.as_ref(),
-                &observation_request,
+                &persistence_request,
                 &persist_session_id,
                 reused_existing,
             )
@@ -277,10 +254,18 @@ pub async fn create_terminal_session(
         }
     }
 
-    if let Some((launch_id, cli_tool)) = launch_binding {
+    if let Some(launch_id) = launch_binding {
+        let effective_cli_tool = observation_request.effective_cli_tool();
+        let cli_tool = effective_cli_tool.as_id();
         let mut bound = false;
         for attempt in 0..10 {
-            match launch_history_service.bind_pty_session(&launch_id, &session_id, &cli_tool) {
+            match launch_history_service.bind_pty_session(
+                &launch_id,
+                &session_id,
+                cli_tool,
+                resolved_model_id.as_deref(),
+                observation_request.provider_id.as_deref(),
+            ) {
                 Ok(Some(_)) => {
                     bound = true;
                     break;
@@ -290,13 +275,57 @@ pub async fn create_terminal_session(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    warn!(launch_id = %launch_id, session_id = %session_id, cli_tool = %cli_tool, error = %error, "failed to bind PTY to launch history");
+                    warn!(launch_id = %launch_id, session_id = %session_id, cli_tool, error = %error, "failed to bind PTY to launch history");
                     break;
                 }
             }
         }
         if !bound {
-            warn!(launch_id = %launch_id, session_id = %session_id, cli_tool = %cli_tool, "launch history row was not available for exact PTY binding");
+            let runtime_kind = if observation_request.ssh.is_some() {
+                "ssh"
+            } else if observation_request.wsl.is_some() {
+                "wsl"
+            } else {
+                "local"
+            };
+            let project_name = launch_project_name(&observation_request.project_path);
+            let launch_cwd = if observation_request.ssh.is_some() {
+                Some(observation_request.project_path.as_str())
+            } else {
+                observation_request
+                    .workspace_path
+                    .as_deref()
+                    .or(Some(observation_request.project_path.as_str()))
+            };
+            match launch_history_service.bind_or_add_created_session(CreatedLaunchHistory {
+                launch_id: &launch_id,
+                project_name: &project_name,
+                project_path: &observation_request.project_path,
+                pty_session_id: &session_id,
+                cli_tool,
+                runtime_kind,
+                wsl_distro: observation_request
+                    .wsl
+                    .as_ref()
+                    .and_then(|wsl| wsl.distro.as_deref()),
+                workspace_name: observation_request.workspace_name.as_deref(),
+                workspace_path: observation_request.workspace_path.as_deref(),
+                launch_cwd,
+                provider_id: observation_request.provider_id.as_deref(),
+                model_id: resolved_model_id.as_deref(),
+                provider_selection: Some(observation_request.provider_selection.as_str()),
+                launch_profile_id: observation_request.launch_profile_id.as_deref(),
+                workspace_snapshot_id: observation_request.workspace_snapshot_id.as_deref(),
+            }) {
+                Ok(_) => {}
+                Err(error) => warn!(
+                    launch_id = %launch_id,
+                    session_id = %session_id,
+                    cli_tool,
+                    error = %error,
+                    "failed to create fallback launch history row"
+                ),
+            }
         }
     }
 
@@ -349,13 +378,20 @@ pub fn write_terminal(
     service: State<'_, Arc<TerminalBackendState>>,
     session_id: String,
     data: String,
+    // `"system"` = 前端代答的终端查询回复；缺省视为用户输入。
+    source: Option<String>,
 ) -> AppResult<()> {
     debug!(
         session_id = %session_id,
         input = %summarize_terminal_input(&data),
         "terminal-input.trace tauri.write_terminal"
     );
-    service.backend().write(&session_id, &data)
+    let backend = service.backend();
+    if source.as_deref() == Some("system") {
+        backend.write_reply(&session_id, &data)
+    } else {
+        backend.write(&session_id, &data)
+    }
 }
 
 /// 调整终端大小
@@ -707,6 +743,7 @@ mod tests {
 
     use cc_panes_core::models::{SavedSession, TerminalBufferMode, TerminalSessionProvenance};
     use cc_panes_core::repository::Database;
+    use cc_panes_core::services::TerminalBackend;
     use cc_panes_core::utils::AppPaths;
 
     use super::*;
@@ -932,4 +969,122 @@ mod tests {
         assert_eq!(summary["bytes"].as_array().unwrap().len(), 32);
         assert_eq!(summary["truncated"], true);
     }
+}
+
+/// 前端声明当前不可见的会话全集（隐藏零投递闸门，docs/78 §4）。
+///
+/// 全量覆盖语义，daemon 按连接替换整个集合。**不保证送达**（旧 daemon 会
+/// 静默丢弃、断线期间无投递），调用方不得据此放松前端 512KB 积压兜底。
+#[tauri::command]
+pub fn set_hidden_terminal_sessions(sessions: Vec<String>) {
+    crate::services::report_hidden_sessions(sessions);
+}
+
+/// 前端报告某会话的输出已消化到哪个累计 endSeq（投递回执，docs/71 §9.2 B-5）。
+///
+/// 语义是"解析完**或**被任何丢弃路径丢弃"——后台标签把 chunk 收进隐藏积压同样
+/// 算消化完。若跟着 checkpoint 锚点账一起在丢弃时扣住不报，后台标签会让回执永不
+/// 推进，上游窗口关死、生产者永久暂停。
+///
+/// 累计值 + max-merge：重复投递不重复计费、乱序不倒退、丢一条下次自愈。
+/// 两条后端形态都要覆盖——in-process 直接记到本进程的 TerminalService，daemon
+/// 模式经 control WS 转给 daemon 进程。送不到不报错：daemon 侧 `ever_acked` 保持
+/// false，闸门据此降级放行，退回今天的行为。
+#[tauri::command]
+pub fn ack_terminal_output(
+    service: State<'_, Arc<TerminalBackendState>>,
+    session_id: String,
+    processed_end_seq: u64,
+) {
+    service
+        .backend()
+        .ack_terminal_output(&session_id, processed_end_seq);
+    // 只在 daemon 模式转发：in-process 模式没有 control link 消费待发队列，
+    // 无条件投进去会让那张 map 一直留着每个会话的最后一笔（不会无限涨，但也
+    // 永远排不空——在一个专治积压的改动里留这种东西说不过去）。
+    if service.kind() == TerminalBackendKind::Daemon {
+        crate::services::report_output_ack(session_id, processed_end_seq);
+    }
+}
+
+/// checkpoint+delta 结构化恢复快照（M3b-3）。
+///
+/// **照抄旧 get_terminal_replay_snapshot 的两件副作用**（M3b 设计红线）：
+/// history watcher 恢复 + bridge.start_session_after_replay——轮询差分基线用
+/// photo+delta 的拼接串，与旧快照坐标系一致（前缀增长在两张照片之间保持）。
+/// 旧 daemon 缺路由（CHECKPOINT_UNSUPPORTED）→ 回落旧 /snapshot 包成纯 delta
+/// 形状——前端消费方只有一个形状。
+#[tauri::command]
+pub fn get_terminal_recovery_snapshot(
+    app_handle: AppHandle,
+    service: State<'_, Arc<TerminalBackendState>>,
+    launch_history_service: State<'_, Arc<LaunchHistoryService>>,
+    history_watch_manager: State<'_, Arc<HistoryWatchManager>>,
+    session_id: String,
+) -> AppResult<Option<cc_panes_core::models::TerminalRecoverySnapshot>> {
+    debug!(session_id = %session_id, "cmd::get_terminal_recovery_snapshot");
+    let backend = service.backend();
+    let recovery = match backend.get_session_recovery_snapshot(&session_id) {
+        Ok(recovery) => recovery,
+        Err(error) if error.code() == Some("CHECKPOINT_UNSUPPORTED") => {
+            // 旧 daemon：回落旧端点，包成 checkpoint: None 纯 delta 形状。
+            backend
+                .get_session_replay_snapshot(&session_id)?
+                .map(|snapshot| cc_panes_core::models::TerminalRecoverySnapshot {
+                    checkpoint: None,
+                    delta: snapshot.data,
+                    buffer_mode: snapshot.buffer_mode,
+                    end_seq: 0,
+                    checkpoint_epoch: 0,
+                })
+        }
+        Err(error) => return Err(error),
+    };
+
+    if let Some(recovery) = recovery
+        .as_ref()
+        .filter(|_| service.kind() == TerminalBackendKind::Daemon)
+    {
+        if let Ok(Some(record)) = launch_history_service.find_by_pty_session_id(&session_id) {
+            if let Err(error) =
+                history_watch_manager.on_session_created(&session_id, &record.project_path)
+            {
+                warn!(session_id = %session_id, error = %error, "failed to restore local history watcher");
+            }
+        }
+        // 轮询差分基线 = photo+delta 拼接串（与旧快照同坐标系）
+        let baseline = TerminalReplaySnapshot {
+            data: recovery
+                .checkpoint
+                .as_ref()
+                .map(|cp| format!("{}{}", cp.snapshot_ansi, recovery.delta))
+                .unwrap_or_else(|| recovery.delta.clone()),
+            buffer_mode: recovery.buffer_mode,
+        };
+        let bridge = app_handle.state::<Arc<TerminalDaemonEventBridge>>();
+        bridge.start_session_after_replay(session_id, backend, &baseline);
+    }
+
+    Ok(recovery)
+}
+
+/// 前端上传终端画面照片（checkpoint，M3b-2）。
+///
+/// 经 backend 分发：daemon 模式走 REST（旧 daemon 返回 CHECKPOINT_UNSUPPORTED
+/// 结构化错误，供前端 capability 探测关断）；in-process 模式直存 ReplayBuffer。
+/// 拒收（stale/gap/future/epoch/too-large）是**结果**不是错误，以
+/// `StoreCheckpointOutcome` 结构化返回。
+#[tauri::command]
+pub async fn upload_terminal_checkpoint(
+    service: State<'_, Arc<TerminalBackendState>>,
+    session_id: String,
+    checkpoint: crate::models::TerminalCheckpoint,
+) -> AppResult<crate::models::StoreCheckpointOutcome> {
+    debug!(session_id = %session_id, "cmd::upload_terminal_checkpoint");
+    let backend = service.backend();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.store_session_checkpoint(&session_id, checkpoint)
+    })
+    .await
+    .map_err(|e| AppError::from(e.to_string()))?
 }

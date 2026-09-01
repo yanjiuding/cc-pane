@@ -48,12 +48,41 @@
 .onboarding-demo-module:nth-child(4) { animation-delay: calc(var(--dur-slow) + var(--dur-slow) + var(--dur-slow)); }
 .onboarding-demo-dock { animation-name: onboarding-demo-dock; }
 
+/* 旅程条当前节点呼吸环（SetupGuideChecklist） */
+@keyframes guide-node-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--app-active-bg); }
+  50% { box-shadow: 0 0 0 6px var(--app-active-bg); }
+}
+.guide-node-pulse { animation: guide-node-pulse 2400ms var(--ease-in-out) infinite; }
+
+/* 并排启动视觉：终端行逐行打入（OnboardingVisual） */
+@keyframes demo-type-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+.demo-type-in {
+  animation: demo-type-in var(--dur-slow) var(--ease-out) both;
+}
+
+/* aha 退让：launchPair 成功后弹窗淡出缩边 2.6s，让用户看到身后双终端启动
+   （OnboardingGuide，挂在 Dialog 根元素；reduced-motion 下跳过动画直接进就绪步） */
+@keyframes aha-stand-back {
+  0% { opacity: 1; transform: none; }
+  18% { opacity: 0.08; transform: scale(0.965); }
+  82% { opacity: 0.08; transform: scale(0.965); }
+  100% { opacity: 1; transform: none; }
+}
+.aha-stand-back { animation: aha-stand-back 2600ms var(--ease-in-out) both; }
+
 @media (prefers-reduced-motion: reduce) {
   .onboarding-demo-scan,
   .onboarding-demo-module,
   .onboarding-demo-tree,
   .onboarding-demo-terminal-line,
-  .onboarding-demo-dock {
+  .onboarding-demo-dock,
+  .guide-node-pulse,
+  .demo-type-in,
+  .aha-stand-back {
     animation: none;
   }
 }
@@ -100,10 +129,10 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-sm: var(--shape-radius-sm, calc(var(--radius) - 4px));
+  --radius-md: var(--shape-radius-md, calc(var(--radius) - 2px));
+  --radius-lg: var(--shape-radius-lg, var(--radius));
+  --radius-xl: var(--shape-radius-xl, calc(var(--radius) + 4px));
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -289,9 +318,44 @@
   --app-status-warning-border: color-mix(in srgb, var(--app-status-warning) 30%, transparent);
   --app-status-danger-bg: color-mix(in srgb, var(--app-status-danger) 10%, transparent);
   --app-status-danger-border: color-mix(in srgb, var(--app-status-danger) 30%, transparent);
+  /* Canvas 管道语义色：管道、粒子和光晕统一从当前主题取色。 */
+  --app-canvas-pipe-primary: #2563EB;
+  --app-canvas-pipe-secondary: #60A5FA;
+  --app-canvas-pipe-highlight: #DBEAFE;
+  --app-canvas-pipe-channel: #FFFFFF;
   /* 身份色（运行环境等"是什么"而非"什么状态"）：WSL / SSH */
   --app-identity-wsl: #B45309;
   --app-identity-ssh: #0E7490;
+  /* CLI 工具身份色（品牌识别，仅用于 Provider/启动器等 CLI 选择场景） */
+  --app-cli-claude: #E8590C;
+  --app-cli-codex: #10A37F;
+  --app-cli-pi: #F59E0B;
+  --app-cli-omp: #EC4899;
+  --app-cli-gemini: #4285F4;
+  --app-cli-kimi: #F97316;
+  --app-cli-glm: #2563EB;
+  --app-cli-opencode: #8B5CF6;
+  --app-cli-cursor: #111827;
+  --app-cli-grok: #71767B;
+  /*
+   * Provider 类型身份色（ProviderAvatar 头像底色）。
+   * 与 --app-cli-* 数值多有重合但**不能复用**：cli 那套是前景色，暗色下被整体提亮
+   * （cursor 亮到 #D1D5DB），而头像是「底色 + 白字」，照搬会白字压浅灰糊成一片。
+   */
+  --app-identity-provider-anthropic: #E8590C;
+  --app-identity-provider-bedrock: #FF9900;
+  --app-identity-provider-vertex: #4285F4;
+  --app-identity-provider-proxy: #6366F1;
+  --app-identity-provider-config-profile: #6B7280;
+  --app-identity-provider-open-ai: #10A37F;
+  --app-identity-provider-gemini: #4285F4;
+  --app-identity-provider-kimi: #F97316;
+  --app-identity-provider-glm: #2563EB;
+  --app-identity-provider-opencode: #8B5CF6;
+  --app-identity-provider-cursor: #111827;
+  --app-identity-provider-grok: #71767B;
+  /* 浅色身份底（bedrock/kimi）上的深墨前景，见 ProviderAvatar */
+  --app-identity-provider-ink: #111827;
 
   /* TitleBar 高光线 */
   --app-titlebar-highlight: none;
@@ -455,9 +519,46 @@
   --app-status-warning-border: color-mix(in srgb, var(--app-status-warning) 30%, transparent); /* TODO(0111-theme): 暗色专属值待设计评审 */
   --app-status-danger-bg: color-mix(in srgb, var(--app-status-danger) 10%, transparent); /* TODO(0111-theme): 暗色专属值待设计评审 */
   --app-status-danger-border: color-mix(in srgb, var(--app-status-danger) 30%, transparent); /* TODO(0111-theme): 暗色专属值待设计评审 */
+  /* Canvas 管道语义色：深色主题使用同一套蓝色层级，避免混入固定白色。 */
+  --app-canvas-pipe-primary: #4C8DF5;
+  --app-canvas-pipe-secondary: #79C0FF;
+  --app-canvas-pipe-highlight: #DCEBFF;
+  --app-canvas-pipe-channel: #1E2024;
   /* 身份色（暗色亮化） */
   --app-identity-wsl: #FCD34D;
   --app-identity-ssh: #67E8F9;
+  /* CLI 工具身份色（暗色亮化，cursor/grok 品牌色过暗改中性亮灰） */
+  --app-cli-claude: #F97B4D;
+  --app-cli-codex: #2FBF9B;
+  --app-cli-pi: #FBBF24;
+  --app-cli-omp: #F472B6;
+  --app-cli-gemini: #6FA8FF;
+  --app-cli-kimi: #FB923C;
+  --app-cli-glm: #5B8DEF;
+  --app-cli-opencode: #A78BFA;
+  --app-cli-cursor: #D1D5DB;
+  --app-cli-grok: #9CA3AF;
+  /*
+   * Provider 身份色暗色套：只有对暗底不成立的两个改值（cursor / config_profile），
+   * 其余品牌色本就是「深底白字」，提亮反而伤对比度，故与亮色同值。
+   * cursor #111827 在 #1E2024 上几乎隐形 → #4B5563（白字对比 7.6:1）；
+   * config_profile #6B7280 亮暗都发灰 → #8892A4（白字 3.1:1，对底色 4.7:1）。
+   * 同值项不能省：colorGuard 要求 :root 与 .dark 的 token 清单全等。
+   */
+  --app-identity-provider-anthropic: #E8590C;
+  --app-identity-provider-bedrock: #FF9900;
+  --app-identity-provider-vertex: #4285F4;
+  --app-identity-provider-proxy: #6366F1;
+  --app-identity-provider-config-profile: #8892A4;
+  --app-identity-provider-open-ai: #10A37F;
+  --app-identity-provider-gemini: #4285F4;
+  --app-identity-provider-kimi: #F97316;
+  --app-identity-provider-glm: #2563EB;
+  --app-identity-provider-opencode: #8B5CF6;
+  --app-identity-provider-cursor: #4B5563;
+  --app-identity-provider-grok: #71767B;
+  /* 浅色身份底（bedrock/kimi）上的深墨前景，见 ProviderAvatar */
+  --app-identity-provider-ink: #111827;
 
   /* TitleBar 高光线 */
   --app-titlebar-highlight: linear-gradient(90deg, transparent, rgba(255,255,255,0.05) 20%, rgba(255,255,255,0.08) 50%, rgba(255,255,255,0.05) 80%, transparent);
@@ -491,6 +592,550 @@
   --notch-tab-hover-fg: #C9D1D9;
   --notch-tab-border: rgba(255, 255, 255, 0.09);
 }
+
+/* ===== Named application themes ===== */
+:root[data-theme="cyber-purple"] {
+  color-scheme: dark;
+  --background: #1b1920;
+  --foreground: #eeeaf5;
+  --card: #292630;
+  --card-foreground: #eeeaf5;
+  --popover: #302c39;
+  --popover-foreground: #eeeaf5;
+  --primary: #9b7cf6;
+  --primary-foreground: #ffffff;
+  --secondary: #302c39;
+  --secondary-foreground: #eeeaf5;
+  --muted: #292630;
+  --muted-foreground: #aaa2b8;
+  --accent: #373142;
+  --accent-foreground: #eeeaf5;
+  --border: rgba(238, 234, 245, 0.10);
+  --input: rgba(238, 234, 245, 0.13);
+  --ring: #9b7cf6;
+  --sidebar: #242129;
+  --sidebar-foreground: #eeeaf5;
+  --sidebar-primary: #9b7cf6;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #302c39;
+  --sidebar-accent-foreground: #eeeaf5;
+  --sidebar-border: rgba(238, 234, 245, 0.09);
+  --sidebar-ring: #9b7cf6;
+  --app-menubar: #19171d;
+  --app-sidebar: #242129;
+  --app-tabbar: #201d25;
+  --app-content: #201d25;
+  --app-bg-deep: #17161b;
+  --app-bg-sidebar-deep: #19171d;
+  --app-overlay: #302c39;
+  --app-accent: #9b7cf6;
+  --app-text-primary: #eeeaf5;
+  --app-text-secondary: #aaa2b8;
+  --app-text-tertiary: #7f778d;
+  --app-border: rgba(238, 234, 245, 0.10);
+  --app-hover: rgba(238, 234, 245, 0.065);
+  --app-active-bg: rgba(155, 124, 246, 0.16);
+  --app-glass-bg: rgba(36, 33, 41, 0.76);
+  --app-glass-bg-heavy: rgba(32, 29, 37, 0.86);
+  --app-glass-bg-light: rgba(255, 255, 255, 0.035);
+  --app-glass-border: rgba(238, 234, 245, 0.09);
+  --app-home-surface: rgba(255, 255, 255, 0.025);
+  --app-home-surface-light: rgba(255, 255, 255, 0.035);
+  --app-home-surface-hover: rgba(255, 255, 255, 0.055);
+  --app-home-border: rgba(238, 234, 245, 0.09);
+  --app-home-border-hover: rgba(238, 234, 245, 0.14);
+  --app-activity-item-active: rgba(155, 124, 246, 0.15);
+  --app-active-gradient-from: rgba(155, 124, 246, 0.18);
+  --app-active-gradient-to: rgba(155, 124, 246, 0.05);
+  --app-warning: #d8aa45;
+  --app-warning-bg: rgba(216, 170, 69, 0.12);
+  --app-input-bg: rgba(255, 255, 255, 0.05);
+  --app-canvas-pipe-primary: #9b7cf6;
+  --app-canvas-pipe-secondary: #c4b5fd;
+  --app-canvas-pipe-highlight: #f0ebff;
+  --app-canvas-pipe-channel: #201d25;
+  --app-activity-bar-bg: #19171d;
+  --app-sidebar-bg: #242129;
+  --app-panel-bg: #292630;
+  --app-icon-active: #eeeaf5;
+  --app-icon-inactive: #7f778d;
+  --app-icon-hover: #aaa2b8;
+  --app-tab-active-border: #9b7cf6;
+  --app-terminal-bg: #17161d;
+  --app-terminal-fg: #f0edf7;
+  --app-terminal-cursor: #b49af9;
+  --app-terminal-selection: rgba(155, 124, 246, 0.32);
+  --editor-bg: #1b1920;
+  --editor-tab-bar-bg: #201d25;
+  --editor-tab-active-bg: #292630;
+  --editor-tab-inactive-bg: #201d25;
+  --editor-tab-active-fg: #eeeaf5;
+  --editor-tab-inactive-fg: #7f778d;
+  --editor-tab-border: rgba(238, 234, 245, 0.09);
+  --editor-breadcrumb-bg: #1b1920;
+  --editor-breadcrumb-fg: #aaa2b8;
+  --editor-breadcrumb-fg-active: #eeeaf5;
+  --editor-selection-bg: rgba(155, 124, 246, 0.25);
+  --editor-line-highlight: rgba(255, 255, 255, 0.05);
+  --notch-tab-active-bg: rgba(155, 124, 246, 0.15);
+  --notch-tab-active-fg: #eeeaf5;
+  --notch-tab-inactive-fg: #8c8499;
+  --notch-tab-hover-bg: rgba(255, 255, 255, 0.06);
+  --notch-tab-hover-fg: #d8d2e2;
+  --notch-tab-border: rgba(238, 234, 245, 0.10);
+}
+
+:root[data-theme="amber-gold"] {
+  color-scheme: dark;
+  --background: #1d1b18;
+  --foreground: #f0ede7;
+  --card: #2b2822;
+  --card-foreground: #f0ede7;
+  --popover: #332f28;
+  --popover-foreground: #f0ede7;
+  --primary: #e9a916;
+  --primary-foreground: #211a09;
+  --secondary: #332f28;
+  --secondary-foreground: #f0ede7;
+  --muted: #2b2822;
+  --muted-foreground: #aaa397;
+  --accent: #3a352c;
+  --accent-foreground: #f0ede7;
+  --border: rgba(240, 237, 231, 0.10);
+  --input: rgba(240, 237, 231, 0.13);
+  --ring: #e9a916;
+  --sidebar: #25221d;
+  --sidebar-foreground: #f0ede7;
+  --sidebar-primary: #e9a916;
+  --sidebar-primary-foreground: #211a09;
+  --sidebar-accent: #332f28;
+  --sidebar-accent-foreground: #f0ede7;
+  --sidebar-border: rgba(240, 237, 231, 0.09);
+  --sidebar-ring: #e9a916;
+  --app-menubar: #191714;
+  --app-sidebar: #25221d;
+  --app-tabbar: #211f1b;
+  --app-content: #211f1b;
+  --app-bg-deep: #171613;
+  --app-bg-sidebar-deep: #191714;
+  --app-overlay: #332f28;
+  --app-accent: #e9a916;
+  --app-text-primary: #f0ede7;
+  --app-text-secondary: #aaa397;
+  --app-text-tertiary: #7e786e;
+  --app-border: rgba(240, 237, 231, 0.10);
+  --app-hover: rgba(240, 237, 231, 0.065);
+  --app-active-bg: rgba(233, 169, 22, 0.15);
+  --app-glass-bg: rgba(37, 34, 29, 0.76);
+  --app-glass-bg-heavy: rgba(33, 31, 27, 0.86);
+  --app-glass-bg-light: rgba(255, 255, 255, 0.035);
+  --app-glass-border: rgba(240, 237, 231, 0.09);
+  --app-home-surface: rgba(255, 255, 255, 0.025);
+  --app-home-surface-light: rgba(255, 255, 255, 0.035);
+  --app-home-surface-hover: rgba(255, 255, 255, 0.055);
+  --app-home-border: rgba(240, 237, 231, 0.09);
+  --app-home-border-hover: rgba(240, 237, 231, 0.14);
+  --app-activity-item-active: rgba(233, 169, 22, 0.14);
+  --app-active-gradient-from: rgba(233, 169, 22, 0.17);
+  --app-active-gradient-to: rgba(233, 169, 22, 0.04);
+  --app-warning: #e9a916;
+  --app-warning-bg: rgba(233, 169, 22, 0.12);
+  --app-input-bg: rgba(255, 255, 255, 0.05);
+  --app-canvas-pipe-primary: #e9a916;
+  --app-canvas-pipe-secondary: #f6c453;
+  --app-canvas-pipe-highlight: #fff1c7;
+  --app-canvas-pipe-channel: #211f1b;
+  --app-activity-bar-bg: #191714;
+  --app-sidebar-bg: #25221d;
+  --app-panel-bg: #2b2822;
+  --app-icon-active: #f0ede7;
+  --app-icon-inactive: #7e786e;
+  --app-icon-hover: #aaa397;
+  --app-tab-active-border: #e9a916;
+  --app-terminal-bg: #191714;
+  --app-terminal-fg: #f2efe9;
+  --app-terminal-cursor: #f2b72e;
+  --app-terminal-selection: rgba(233, 169, 22, 0.28);
+  --editor-bg: #1d1b18;
+  --editor-tab-bar-bg: #211f1b;
+  --editor-tab-active-bg: #2b2822;
+  --editor-tab-inactive-bg: #211f1b;
+  --editor-tab-active-fg: #f0ede7;
+  --editor-tab-inactive-fg: #7e786e;
+  --editor-tab-border: rgba(240, 237, 231, 0.09);
+  --editor-breadcrumb-bg: #1d1b18;
+  --editor-breadcrumb-fg: #aaa397;
+  --editor-breadcrumb-fg-active: #f0ede7;
+  --editor-selection-bg: rgba(233, 169, 22, 0.22);
+  --editor-line-highlight: rgba(255, 255, 255, 0.045);
+  --notch-tab-active-bg: rgba(233, 169, 22, 0.14);
+  --notch-tab-active-fg: #f0ede7;
+  --notch-tab-inactive-fg: #8c857a;
+  --notch-tab-hover-bg: rgba(255, 255, 255, 0.06);
+  --notch-tab-hover-fg: #ddd8cf;
+  --notch-tab-border: rgba(240, 237, 231, 0.10);
+}
+
+:root[data-theme="warm-gray"] {
+  color-scheme: light;
+  --background: #f7f6f4;
+  --foreground: #24221f;
+  --card: #fffefd;
+  --card-foreground: #24221f;
+  --popover: #fffefd;
+  --popover-foreground: #24221f;
+  --primary: #c95f18;
+  --primary-foreground: #ffffff;
+  --secondary: #efedea;
+  --secondary-foreground: #24221f;
+  --muted: #efedea;
+  --muted-foreground: #67615a;
+  --accent: #ebe8e4;
+  --accent-foreground: #24221f;
+  --border: rgba(45, 38, 31, 0.11);
+  --input: rgba(45, 38, 31, 0.14);
+  --ring: #c95f18;
+  --sidebar: #f2f0ed;
+  --sidebar-foreground: #24221f;
+  --sidebar-primary: #c95f18;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #ebe8e4;
+  --sidebar-accent-foreground: #24221f;
+  --sidebar-border: rgba(45, 38, 31, 0.10);
+  --sidebar-ring: #c95f18;
+  --app-menubar: #efedea;
+  --app-sidebar: #f7f6f4;
+  --app-tabbar: #efedea;
+  --app-content: #fffefd;
+  --app-bg-deep: #efedea;
+  --app-bg-sidebar-deep: #f2f0ed;
+  --app-overlay: #fffefd;
+  --app-accent: #c95f18;
+  --app-text-primary: #24221f;
+  --app-text-secondary: #67615a;
+  --app-text-tertiary: #928b83;
+  --app-border: rgba(45, 38, 31, 0.11);
+  --app-hover: rgba(45, 38, 31, 0.05);
+  --app-active-bg: rgba(201, 95, 24, 0.11);
+  --app-glass-bg: #f7f6f4;
+  --app-glass-bg-heavy: #f2f0ed;
+  --app-glass-bg-light: #fffefd;
+  --app-glass-border: rgba(45, 38, 31, 0.11);
+  --app-home-surface: #f7f6f4;
+  --app-home-surface-light: #fffefd;
+  --app-home-surface-hover: rgba(45, 38, 31, 0.05);
+  --app-home-border: rgba(45, 38, 31, 0.11);
+  --app-home-border-hover: rgba(45, 38, 31, 0.16);
+  --app-activity-item-active: rgba(201, 95, 24, 0.11);
+  --app-active-gradient-from: rgba(201, 95, 24, 0.12);
+  --app-active-gradient-to: rgba(201, 95, 24, 0.025);
+  --app-warning: #9b5a10;
+  --app-warning-bg: rgba(155, 90, 16, 0.09);
+  --app-input-bg: #efedea;
+  --app-canvas-pipe-primary: #c95f18;
+  --app-canvas-pipe-secondary: #e58a4e;
+  --app-canvas-pipe-highlight: #fff0e5;
+  --app-canvas-pipe-channel: #fffefd;
+  --app-activity-bar-bg: #efedea;
+  --app-sidebar-bg: #f7f6f4;
+  --app-panel-bg: #fffefd;
+  --app-icon-active: #24221f;
+  --app-icon-inactive: #928b83;
+  --app-icon-hover: #67615a;
+  --app-tab-active-border: #c95f18;
+  --app-terminal-bg: #fffefd;
+  --app-terminal-fg: #24221f;
+  --app-terminal-cursor: #c95f18;
+  --app-terminal-selection: rgba(201, 95, 24, 0.20);
+  --editor-bg: #fffefd;
+  --editor-tab-bar-bg: #efedea;
+  --editor-tab-active-bg: #fffefd;
+  --editor-tab-inactive-bg: #efedea;
+  --editor-tab-active-fg: #24221f;
+  --editor-tab-inactive-fg: #928b83;
+  --editor-tab-border: rgba(45, 38, 31, 0.10);
+  --editor-breadcrumb-bg: #f7f6f4;
+  --editor-breadcrumb-fg: #67615a;
+  --editor-breadcrumb-fg-active: #24221f;
+  --editor-selection-bg: rgba(201, 95, 24, 0.16);
+  --editor-line-highlight: rgba(45, 38, 31, 0.035);
+  --notch-tab-active-bg: #fffefd;
+  --notch-tab-active-fg: #24221f;
+  --notch-tab-inactive-fg: #67615a;
+  --notch-tab-hover-bg: rgba(45, 38, 31, 0.05);
+  --notch-tab-hover-fg: #24221f;
+  --notch-tab-border: rgba(45, 38, 31, 0.10);
+}
+
+:root[data-theme="sky-blue"] {
+  color-scheme: light;
+  --background: #f3f7fb;
+  --foreground: #192838;
+  --card: #fbfdff;
+  --card-foreground: #192838;
+  --popover: #fbfdff;
+  --popover-foreground: #192838;
+  --primary: #2878d0;
+  --primary-foreground: #ffffff;
+  --secondary: #eaf2fb;
+  --secondary-foreground: #192838;
+  --muted: #eaf2fb;
+  --muted-foreground: #586b7d;
+  --accent: #e3edf8;
+  --accent-foreground: #192838;
+  --border: rgba(28, 69, 105, 0.11);
+  --input: rgba(28, 69, 105, 0.14);
+  --ring: #2878d0;
+  --sidebar: #edf4fb;
+  --sidebar-foreground: #192838;
+  --sidebar-primary: #2878d0;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e3edf8;
+  --sidebar-accent-foreground: #192838;
+  --sidebar-border: rgba(28, 69, 105, 0.10);
+  --sidebar-ring: #2878d0;
+  --app-menubar: #eaf2fb;
+  --app-sidebar: #f3f7fb;
+  --app-tabbar: #eaf2fb;
+  --app-content: #fbfdff;
+  --app-bg-deep: #eaf2fb;
+  --app-bg-sidebar-deep: #edf4fb;
+  --app-overlay: #fbfdff;
+  --app-accent: #2878d0;
+  --app-text-primary: #192838;
+  --app-text-secondary: #586b7d;
+  --app-text-tertiary: #8798a8;
+  --app-border: rgba(28, 69, 105, 0.11);
+  --app-hover: rgba(28, 69, 105, 0.05);
+  --app-active-bg: rgba(40, 120, 208, 0.11);
+  --app-glass-bg: #f3f7fb;
+  --app-glass-bg-heavy: #edf4fb;
+  --app-glass-bg-light: #fbfdff;
+  --app-glass-border: rgba(28, 69, 105, 0.11);
+  --app-home-surface: #f3f7fb;
+  --app-home-surface-light: #fbfdff;
+  --app-home-surface-hover: rgba(28, 69, 105, 0.05);
+  --app-home-border: rgba(28, 69, 105, 0.11);
+  --app-home-border-hover: rgba(28, 69, 105, 0.16);
+  --app-activity-item-active: rgba(40, 120, 208, 0.11);
+  --app-active-gradient-from: rgba(40, 120, 208, 0.12);
+  --app-active-gradient-to: rgba(40, 120, 208, 0.025);
+  --app-warning: #8d6700;
+  --app-warning-bg: rgba(141, 103, 0, 0.08);
+  --app-input-bg: #eaf2fb;
+  --app-canvas-pipe-primary: #2878d0;
+  --app-canvas-pipe-secondary: #5ba3e8;
+  --app-canvas-pipe-highlight: #e7f2ff;
+  --app-canvas-pipe-channel: #fbfdff;
+  --app-activity-bar-bg: #eaf2fb;
+  --app-sidebar-bg: #f3f7fb;
+  --app-panel-bg: #fbfdff;
+  --app-icon-active: #192838;
+  --app-icon-inactive: #8798a8;
+  --app-icon-hover: #586b7d;
+  --app-tab-active-border: #2878d0;
+  --app-terminal-bg: #fbfdff;
+  --app-terminal-fg: #192838;
+  --app-terminal-cursor: #2878d0;
+  --app-terminal-selection: rgba(40, 120, 208, 0.20);
+  --editor-bg: #fbfdff;
+  --editor-tab-bar-bg: #eaf2fb;
+  --editor-tab-active-bg: #fbfdff;
+  --editor-tab-inactive-bg: #eaf2fb;
+  --editor-tab-active-fg: #192838;
+  --editor-tab-inactive-fg: #8798a8;
+  --editor-tab-border: rgba(28, 69, 105, 0.10);
+  --editor-breadcrumb-bg: #f3f7fb;
+  --editor-breadcrumb-fg: #586b7d;
+  --editor-breadcrumb-fg-active: #192838;
+  --editor-selection-bg: rgba(40, 120, 208, 0.16);
+  --editor-line-highlight: rgba(28, 69, 105, 0.035);
+  --notch-tab-active-bg: #fbfdff;
+  --notch-tab-active-fg: #192838;
+  --notch-tab-inactive-fg: #586b7d;
+  --notch-tab-hover-bg: rgba(28, 69, 105, 0.05);
+  --notch-tab-hover-fg: #192838;
+  --notch-tab-border: rgba(28, 69, 105, 0.10);
+}
+
+/* THEME SHAPES START */
+:root[data-shape="soft"] {
+  --radius: 0.5rem;
+  --shape-radius-sm: 0.25rem;
+  --shape-radius-md: 0.375rem;
+  --shape-radius-lg: 0.5rem;
+  --shape-radius-xl: 0.75rem;
+  --shape-border-width: 1px;
+  --shape-shadow: none;
+  --shape-backdrop-blur: 0px;
+}
+
+:root[data-shape="slab"] {
+  --radius: 0.25rem;
+  --shape-radius-sm: 0.125rem;
+  --shape-radius-md: 0.1875rem;
+  --shape-radius-lg: 0.25rem;
+  --shape-radius-xl: 0.375rem;
+  --shape-border-width: 1px;
+  --shape-shadow: var(--hi), var(--sh-sm);
+  --shape-backdrop-blur: 0px;
+}
+
+:root[data-shape="sharp"] {
+  --radius: 0px;
+  --shape-radius-sm: 0px;
+  --shape-radius-md: 0px;
+  --shape-radius-lg: 0px;
+  --shape-radius-xl: 0px;
+  --shape-border-width: 1px;
+  --shape-shadow: none;
+  --shape-backdrop-blur: 0px;
+}
+
+:root[data-shape="glass"] {
+  --radius: 0.75rem;
+  --shape-radius-sm: 0.5rem;
+  --shape-radius-md: 0.625rem;
+  --shape-radius-lg: 0.75rem;
+  --shape-radius-xl: 1rem;
+  --shape-border-width: 1px;
+  --shape-shadow: var(--sh-md);
+  --shape-backdrop-blur: 16px;
+}
+
+:root[data-shape="panel"] {
+  --radius: 0px;
+  --shape-radius-sm: 0px;
+  --shape-radius-md: 0px;
+  --shape-radius-lg: 0px;
+  --shape-radius-xl: 0px;
+  --shape-border-width: 1px;
+  --shape-shadow: none;
+  --shape-backdrop-blur: 0px;
+}
+
+:root[data-shape="carbon"] {
+  --radius: 0.375rem;
+  --shape-radius-sm: 0.125rem;
+  --shape-radius-md: 0.25rem;
+  --shape-radius-lg: 0.375rem;
+  --shape-radius-xl: 0.5rem;
+  --shape-border-width: 1px;
+  --shape-shadow: var(--sh-md);
+  --shape-backdrop-blur: 8px;
+}
+
+:where(.shape-chrome, .shape-surface) {
+  transition:
+    box-shadow var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.shape-panel {
+  border-radius: var(--shape-radius-lg);
+  transition:
+    border-radius var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+:where(.shape-control, .shape-input) {
+  border-radius: var(--shape-radius-md);
+  transition:
+    border-radius var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+:root[data-shape="slab"] :where(.shape-chrome, .shape-surface, .shape-panel),
+:root[data-shape="sharp"] :where(.shape-chrome, .shape-surface, .shape-panel),
+:root[data-shape="panel"] :where(.shape-chrome, .shape-surface, .shape-panel) {
+  border-width: var(--shape-border-width);
+  border-style: solid;
+  border-color: var(--app-border);
+  box-shadow: var(--shape-shadow);
+}
+
+:root[data-shape="glass"] :where(.shape-chrome, .shape-surface, .shape-panel) {
+  background-color: color-mix(in srgb, var(--app-panel-bg-effective) 78%, transparent) !important;
+  border: var(--shape-border-width) solid var(--app-border);
+  box-shadow: var(--shape-shadow);
+  backdrop-filter: blur(var(--shape-backdrop-blur));
+}
+
+:root[data-shape="carbon"] :where(.shape-chrome, .shape-surface, .shape-panel) {
+  background-color: color-mix(in srgb, var(--app-panel-bg-effective) 90%, transparent) !important;
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--app-border) 38%, transparent) 0 1px,
+    transparent 1px 4px
+  ) !important;
+  border: var(--shape-border-width) solid var(--app-border);
+  box-shadow: var(--shape-shadow);
+  backdrop-filter: blur(var(--shape-backdrop-blur));
+}
+
+:root[data-shape="glass"] .shape-input,
+:root[data-shape="carbon"] .shape-input {
+  background-color: var(--app-panel-bg-effective);
+  background-image: none;
+  backdrop-filter: none;
+}
+
+.theme-shape-preview {
+  border-radius: var(--preview-radius);
+  background: var(--app-bg-deep);
+  box-shadow: var(--preview-shadow, none);
+}
+
+.theme-shape-preview-chrome {
+  background: var(--app-menubar);
+}
+
+.theme-shape-preview-sidebar {
+  border-radius: var(--preview-radius);
+  background: var(--app-sidebar-bg);
+}
+
+.theme-shape-preview-panel {
+  border-radius: var(--preview-radius);
+  background: var(--app-panel-bg-effective);
+}
+
+.theme-shape-preview[data-shape-preview="soft"] {
+  --preview-radius: 0.5rem;
+}
+
+.theme-shape-preview[data-shape-preview="slab"] {
+  --preview-radius: 0.25rem;
+  --preview-shadow: var(--hi), var(--sh-sm);
+}
+
+.theme-shape-preview[data-shape-preview="sharp"],
+.theme-shape-preview[data-shape-preview="panel"] {
+  --preview-radius: 0px;
+}
+
+.theme-shape-preview[data-shape-preview="panel"] {
+  border-width: 2px;
+}
+
+.theme-shape-preview[data-shape-preview="glass"] {
+  --preview-radius: 0.75rem;
+  --preview-shadow: var(--sh-md);
+  background: color-mix(in srgb, var(--app-panel-bg-effective) 72%, transparent);
+}
+
+.theme-shape-preview[data-shape-preview="carbon"] {
+  --preview-radius: 0.375rem;
+  --preview-shadow: var(--sh-md);
+  background-color: color-mix(in srgb, var(--app-panel-bg-effective) 88%, transparent);
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--app-border) 45%, transparent) 0 1px,
+    transparent 1px 4px
+  );
+}
+/* THEME SHAPES END */
 
 @layer base {
   * {
@@ -528,9 +1173,26 @@
   color: var(--cc-terminal-fg);
 }
 
+/* xterm 从容器原点开始画，不留边距时首列字形直接顶着面板边框。padding 挂在 host 上而不是
+   .xterm 上：FitAddon 靠 getComputedStyle(element.parentElement).width 反推列数，取到的是
+   content box（padding 已扣），行列数自动跟着收；挂到 .xterm 上则 .xterm-viewport 连同滚动条
+   一起内缩，贴边的从文字变成滚动条。纵向留得比横向窄——上下每多 8px 就可能被 FitAddon 的
+   向下取整吃掉一整行可见内容，而横向 10px 还不到一个字符宽。 */
+.cc-terminal-host {
+  padding: 4px 10px;
+}
+
 .cc-terminal-host .xterm .composition-view {
   background: var(--cc-terminal-bg);
   color: var(--cc-terminal-fg);
+}
+
+/* DOM 渲染器兜底：body 的 antialiased 适合 Inter 正文，继承到终端却把等宽
+   webfont 的细笔画磨得发虚。终端区改回 subpixel-antialiased 还原厚度。
+   WebGL 渲染器走 canvas，不受此影响（壁纸透明 / 无 WebGL2 时才会落到 DOM）。 */
+:root[data-platform="macos"] .cc-terminal-host .xterm {
+  -webkit-font-smoothing: subpixel-antialiased;
+  -moz-osx-font-smoothing: auto;
 }
 
 /* ============================================
@@ -658,6 +1320,173 @@
   50% {
     transform: scale(1.3);
     opacity: 0.15;
+  }
+}
+
+@keyframes canvas-pipe-signal-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -64px; }
+}
+
+@keyframes canvas-pipe-energy-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -136px; }
+}
+
+@keyframes canvas-pipe-spark-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -208px; }
+}
+
+@keyframes canvas-pipe-active-breathe {
+  0%, 100% {
+    opacity: 0.2;
+    filter: drop-shadow(0 0 1px color-mix(in srgb, currentColor 34%, transparent));
+  }
+  48% {
+    opacity: 0.48;
+    filter: drop-shadow(0 0 2px color-mix(in srgb, currentColor 52%, transparent));
+  }
+}
+
+@keyframes canvas-pipe-port-throb {
+  0%, 100% { opacity: 0.28; stroke-width: 0.65px; }
+  48% { opacity: 0.72; stroke-width: 1.1px; }
+}
+
+@keyframes canvas-pipe-port-orbit {
+  from { stroke-dashoffset: 0; transform: rotate(0deg); }
+  to { stroke-dashoffset: -30px; transform: rotate(360deg); }
+}
+
+@keyframes canvas-pipe-core-flicker {
+  0%, 100% { opacity: 0.72; transform: scale(0.9); }
+  48% { opacity: 1; transform: scale(1.12); }
+}
+
+.canvas-pipe-casing {
+  filter: drop-shadow(0 0 1px color-mix(in srgb, currentColor 18%, transparent));
+}
+
+.canvas-pipe-aura {
+  animation: canvas-pipe-active-breathe 2.6s ease-in-out infinite;
+}
+
+.canvas-pipe-channel {
+  filter: drop-shadow(0 0 1px color-mix(in srgb, var(--app-canvas-pipe-channel) 80%, transparent));
+}
+
+.canvas-pipe-path {
+  filter: drop-shadow(0 0 1.5px color-mix(in srgb, currentColor 46%, transparent));
+}
+
+.canvas-pipe-signal {
+  filter: drop-shadow(0 0 1.5px color-mix(in srgb, currentColor 72%, transparent));
+  animation: canvas-pipe-signal-flow 1.1s linear infinite;
+}
+
+.canvas-pipe-energy-lane {
+  filter: drop-shadow(0 0 1.25px color-mix(in srgb, currentColor 52%, transparent));
+  animation: canvas-pipe-energy-flow 1.9s linear infinite;
+}
+
+.canvas-pipe-spark-lane {
+  filter: drop-shadow(0 0 1px color-mix(in srgb, var(--app-canvas-pipe-highlight) 38%, transparent));
+  animation: canvas-pipe-spark-flow 2.8s linear infinite;
+}
+
+.canvas-pipe-port {
+  filter: drop-shadow(0 0 2.5px color-mix(in srgb, currentColor 38%, transparent));
+}
+
+.canvas-pipe-port-ring {
+  filter: drop-shadow(0 0 1.5px currentColor);
+}
+
+.canvas-pipe-port-aura {
+  animation: canvas-pipe-port-throb 2.2s ease-in-out infinite;
+}
+
+.canvas-pipe-port-orbit {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: canvas-pipe-port-orbit 2.1s linear infinite;
+}
+
+.canvas-pipe-port-core {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: canvas-pipe-core-flicker 1.1s ease-in-out infinite;
+}
+
+.canvas-animation-reduced .canvas-pipe-aura,
+.canvas-animation-reduced .canvas-pipe-path,
+.canvas-animation-reduced .canvas-pipe-signal {
+  animation-duration: 3.2s;
+}
+
+.canvas-animation-reduced .canvas-pipe-energy-lane {
+  animation-duration: 3.2s;
+}
+
+.canvas-animation-reduced .canvas-pipe-spark-lane {
+  animation-duration: 4.8s;
+}
+
+.canvas-animation-reduced .canvas-pipe-port-orbit {
+  animation-duration: 3.4s;
+}
+
+.canvas-animation-off .canvas-pipe-aura,
+.canvas-animation-off .canvas-pipe-path,
+.canvas-animation-off .canvas-pipe-signal,
+.canvas-animation-off .canvas-pipe-energy-lane,
+.canvas-animation-off .canvas-pipe-spark-lane,
+.canvas-animation-off .canvas-pipe-port-aura,
+.canvas-animation-off .canvas-pipe-port-orbit,
+.canvas-animation-off .canvas-pipe-port-core {
+  animation: none;
+}
+
+@keyframes canvas-node-waiting-breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--app-status-warning) 22%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--app-status-warning) 12%, transparent);
+  }
+}
+
+@keyframes canvas-node-completed-flash {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--app-status-success) 45%, transparent);
+  }
+  38% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--app-status-success) 24%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--app-status-success) 0%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-pipe-aura,
+  .canvas-pipe-path,
+  .canvas-pipe-signal,
+  .canvas-pipe-energy-lane,
+  .canvas-pipe-spark-lane,
+  .canvas-pipe-port-aura,
+  .canvas-pipe-port-orbit,
+  .canvas-pipe-port-core {
+    animation: none;
+  }
+
+  [data-flow-status="waiting"] > .pointer-events-none {
+    animation: none;
+  }
+
+  .canvas-node-completed-flash {
+    animation: none;
   }
 }
 

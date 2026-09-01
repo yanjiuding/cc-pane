@@ -77,6 +77,7 @@ describe("TitleBar", () => {
   it("keeps window controls out of the drag region", () => {
     renderTitleBar(<TitleBar />);
 
+    expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
     const minimizeButton = screen.getByRole("button", { name: "最小化" });
 
     fireEvent.click(minimizeButton);
@@ -177,6 +178,13 @@ describe("TitleBar", () => {
     expect(
       screen.getByTestId("titlebar-toggle-right-dock").querySelector(".lucide-panel-right-close"),
     ).not.toBeNull();
+  });
+
+  it("does not extend the right dock divider through the titlebar", () => {
+    mockRightDockVisible.mockReturnValue(true);
+    const { container } = renderTitleBar(<TitleBar />);
+
+    expect(container.querySelector("[data-right-dock-divider]")).toBeNull();
   });
 
   it("shows an amber dot on the right dock entry for unread AI panels", () => {

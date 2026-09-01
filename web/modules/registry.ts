@@ -1,5 +1,4 @@
 import {
-  Boxes,
   History,
   ListTodo,
   PanelTopOpen,
@@ -16,7 +15,6 @@ import type { TaskBinding } from "@/types";
 export const MODULE_IDS = [
   "ssh",
   "orchestration",
-  "resources",
   "todo",
   "aiPanel",
   "sessionHistory",
@@ -50,6 +48,7 @@ export interface ModuleDef {
   open: (position: ModulePosition) => void;
   badge?: BadgeSource;
   minimal: boolean;
+  configurable?: boolean;
 }
 
 function openSsh(position: ModulePosition) {
@@ -69,22 +68,10 @@ function openSsh(position: ModulePosition) {
   });
 }
 
-function openOrchestration(position: ModulePosition) {
+function openOrchestration(_position: ModulePosition) {
   const activity = useActivityBarStore.getState();
-  if (position === "activityBar") {
-    activity.toggleView("orchestration");
-    return;
-  }
-  activity.openOrchestrationOverlay();
-}
-
-function openResources(position: ModulePosition) {
-  const activity = useActivityBarStore.getState();
-  if (position === "activityBar") {
-    activity.toggleResourcesMode();
-    return;
-  }
-  activity.setAppViewMode("resources");
+  activity.closeOrchestrationOverlay();
+  useRightDockStore.setState({ visible: true, activeView: "orchestration" });
 }
 
 function openTodo(position: ModulePosition) {
@@ -93,7 +80,11 @@ function openTodo(position: ModulePosition) {
     activity.toggleTodoMode();
     return;
   }
-  activity.setAppViewMode("todo");
+  useActivityBarStore.setState({
+    appViewMode: "todo",
+    sidebarVisible: true,
+    orchestrationOverlayOpen: false,
+  });
 }
 
 function openAiPanel(position: ModulePosition) {
@@ -139,20 +130,12 @@ export const MODULE_REGISTRY: readonly ModuleDef[] = [
     id: "orchestration",
     icon: Workflow,
     titleKey: "moduleNames.orchestration",
-    surfaces: ["activityBar", "rightDock", "overlay"],
-    defaultPosition: "activityBar",
+    surfaces: ["rightDock", "overlay"],
+    defaultPosition: "rightDock",
     open: openOrchestration,
     badge: orchestrationBadge,
     minimal: false,
-  },
-  {
-    id: "resources",
-    icon: Boxes,
-    titleKey: "moduleNames.resources",
-    surfaces: ["activityBar", "rightDock", "fullscreen"],
-    defaultPosition: "activityBar",
-    open: openResources,
-    minimal: false,
+    configurable: false,
   },
   {
     id: "todo",
@@ -177,7 +160,7 @@ export const MODULE_REGISTRY: readonly ModuleDef[] = [
     id: "sessionHistory",
     icon: History,
     titleKey: "moduleNames.sessionHistory",
-    surfaces: ["rightDock", "commandPalette", "settings"],
+    surfaces: ["activityBar", "rightDock", "commandPalette", "settings"],
     defaultPosition: "rightDock",
     open: openSessionHistory,
     minimal: false,

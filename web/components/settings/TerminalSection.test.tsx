@@ -27,12 +27,17 @@ function createValue(overrides: Partial<TerminalSettings> = {}): TerminalSetting
     scrollback: 5000,
     themeMode: "followApp",
     rendererMode: "auto",
+    showContextUsage: true,
+    showStatusBar: true,
+    taskQueueEnabled: true,
+    pathLinksEnabled: true,
     shell: null,
     disableConptySanitize: null,
     resumeIdBackfillEnabled: null,
     daemonEnabled: false,
     daemonOrphanTtlMinutes: 1440,
     daemonOrphanReaperDisabled: false,
+    snapshotApplyKillEnabled: false,
     autoAdoptDaemonSessions: false,
     lowerSessionPriority: true,
     sessionCpuWeight: null,
@@ -90,16 +95,68 @@ describe("TerminalSection", () => {
     const onChange = vi.fn();
     render(<TerminalSection value={createValue()} onChange={onChange} />);
 
-    const selects = screen.getAllByRole("combobox");
-    // 顺序：themeMode → cursorStyle → rendererMode
-    await user.selectOptions(selects[0], "dark");
+    await user.click(screen.getByRole("combobox", { name: /终端主题|Terminal theme/i }));
+    await user.click(screen.getByRole("option", { name: /深色|Dark/i }));
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ themeMode: "dark" }));
 
-    await user.selectOptions(selects[1], "bar");
+    await user.click(screen.getByRole("combobox", { name: /光标样式|Cursor style/i }));
+    await user.click(screen.getByRole("option", { name: /竖线|Bar/i }));
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ cursorStyle: "bar" }));
 
-    await user.selectOptions(selects[2], "webgl");
+    await user.click(screen.getByRole("combobox", { name: /渲染器|Renderer/i }));
+    await user.click(screen.getByRole("option", { name: /^(尝试|Try) WebGL$/i }));
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ rendererMode: "webgl" }));
+  });
+
+  it("emits showContextUsage changes", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TerminalSection value={createValue()} onChange={onChange} />);
+
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes[1]).toBeChecked();
+    await user.click(checkboxes[1]);
+
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ showContextUsage: false }));
+  });
+
+  it("emits terminal path link changes", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TerminalSection value={createValue()} onChange={onChange} />);
+
+    const pathLinks = screen.getByRole("switch", { name: /终端文件路径链接|Terminal file path links/i });
+    expect(pathLinks).toBeChecked();
+    await user.click(pathLinks);
+
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ pathLinksEnabled: false }));
+  });
+
+  it("emits showStatusBar changes", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TerminalSection value={createValue()} onChange={onChange} />);
+
+    // 顺序：cursorBlink → showContextUsage → showStatusBar → resumeIdBackfillEnabled
+    const showStatusBar = screen.getAllByRole("checkbox")[2];
+    expect(showStatusBar).toBeChecked();
+    await user.click(showStatusBar);
+
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ showStatusBar: false }));
+    // 不应误伤相邻开关
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ showContextUsage: true }));
+  });
+
+  it("emits task queue feature changes", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TerminalSection value={createValue()} onChange={onChange} />);
+
+    const taskQueue = screen.getByRole("switch", { name: /任务队列|Task queue/i });
+    expect(taskQueue).toBeChecked();
+    await user.click(taskQueue);
+
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ taskQueueEnabled: false }));
   });
 
   it("emits null when the shell input is cleared", () => {
@@ -118,19 +175,19 @@ describe("TerminalSection", () => {
     ]);
     const user = userEvent.setup();
     const onChange = vi.fn();
-    render(<TerminalSection value={createValue()} onChange={onChange} />);
+    const { rerender } = render(<TerminalSection value={createValue()} onChange={onChange} />);
 
     // 等下拉框出现（shell 列表异步加载）
-    const option = await screen.findByRole("option", { name: "PowerShell 7" });
-    expect(option).toBeInTheDocument();
-
-    const shellSelect = (await screen.findByRole("option", { name: "Command Prompt" }))
-      .closest("select")!;
-    await user.selectOptions(shellSelect, "cmd");
+    const shellSelect = await screen.findByRole("combobox", { name: "Shell" });
+    await user.click(shellSelect);
+    expect(screen.getByRole("option", { name: "PowerShell 7" })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Command Prompt" }));
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ shell: "cmd" }));
 
+    rerender(<TerminalSection value={createValue({ shell: "cmd" })} onChange={onChange} />);
     // 选回自动探测 → null
-    await user.selectOptions(shellSelect, "");
+    await user.click(shellSelect);
+    await user.click(screen.getByRole("option", { name: /自动检测|Auto-detect/i }));
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ shell: null }));
   });
 
@@ -141,8 +198,8 @@ describe("TerminalSection", () => {
       <TerminalSection value={createValue({ shell: "D:\\tools\\nu.exe" })} onChange={onChange} />,
     );
 
-    const custom = await screen.findByRole("option", { name: "D:\\tools\\nu.exe" });
-    expect((custom as HTMLOptionElement).selected).toBe(true);
+    const shellSelect = await screen.findByRole("combobox", { name: "Shell" });
+    expect(shellSelect).toHaveTextContent("D:\\tools\\nu.exe");
   });
 
   it("treats a null resumeIdBackfillEnabled as unchecked and toggles it on", async () => {
@@ -151,9 +208,9 @@ describe("TerminalSection", () => {
     render(<TerminalSection value={createValue()} onChange={onChange} />);
 
     const checkboxes = screen.getAllByRole("checkbox");
-    // 顺序：cursorBlink → resumeIdBackfillEnabled
-    expect(checkboxes[1]).not.toBeChecked();
-    await user.click(checkboxes[1]);
+    // 顺序：cursorBlink → showContextUsage → showStatusBar → resumeIdBackfillEnabled
+    expect(checkboxes[3]).not.toBeChecked();
+    await user.click(checkboxes[3]);
 
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ resumeIdBackfillEnabled: true }));
   });

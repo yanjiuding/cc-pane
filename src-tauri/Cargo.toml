@@ -1,6 +1,6 @@
 [package]
 name = "cc-panes"
-version = "0.11.10"
+version = "0.12.9"
 description = "CC-Panes - Multi-instance split-pane manager for Claude Code"
 authors = ["wuxiran"]
 license = "GPL-3.0"
@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 cc-panes-core = { path = "../cc-panes-core" }
 cc-memory = { path = "../cc-memory" }
 cc-cli-adapters = { path = "../cc-cli-adapters" }
+cc-notify = { path = "../cc-notify" }
 tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png", "macos-private-api", "unstable", "devtools"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-deep-link = "2"
@@ -69,13 +70,17 @@ tauri-plugin-updater = ">=2.10"
 # 让 tauri-plugin-updater 内部的 reqwest 获得读取 Windows/macOS 系统代理配置的能力
 # 注意：环境变量代理（HTTP_PROXY/HTTPS_PROXY）由 reqwest 基础的 client-proxy 提供，无需此 feature
 # 要求 tauri-plugin-updater >=2.10（2.10 起依赖 reqwest 0.13，与此处版本一致才能触发 feature 合并）
-reqwest = { version = "0.13", default-features = false, features = ["system-proxy", "json", "rustls"] }
+# socks feature：IM 外推（im_bridge）按用户 ProxySettings 走 socks5 代理时需要
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy", "json", "rustls", "multipart", "socks"] }
 tauri-plugin-process = "2"
 tracing = "0.1"
 log = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
+# test-util 提供 `#[tokio::test(start_paused = true)]`：launch 超时分支的
+# deadline 是 50s 常量（不可注入），只有虚拟时钟才能在测试里稳定触发。
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.38.2"

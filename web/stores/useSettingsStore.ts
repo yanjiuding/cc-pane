@@ -5,7 +5,8 @@ import { handleErrorSilent } from "@/utils";
 import { getDefaultSidebarFavoriteLaunchActionIds } from "@/components/sidebar/launchMenu";
 import { DEFAULT_CCCHAN_SETTINGS } from "./useCCChanStore";
 import type { CCChanSettings } from "@/ccchan/types";
-import type { CliLauncherSettings, LayoutSwitcherSettings, OrchestratorSettings, WallpaperSettings, WebAccessSettings } from "@/types";
+import type { CliLauncherSettings, ImSettings, LayoutSwitcherSettings, OrchestratorSettings, WallpaperSettings, WebAccessSettings } from "@/types";
+import { canonicalThemeShape, DEFAULT_THEME_SHAPE } from "@/theme/themeShapes";
 
 const defaultCloseToTray = () => {
   if (typeof navigator === "undefined") {
@@ -103,6 +104,12 @@ const DEFAULT_TIPS_SETTINGS = {
   sessionCount: 0,
 };
 
+export const DEFAULT_IM_SETTINGS: ImSettings = {
+  enabled: false,
+  pushWhenFocused: true,
+  channels: [],
+};
+
 export const DEFAULT_WALLPAPER_SETTINGS: WallpaperSettings = {
   enabled: false,
   kind: "none",
@@ -135,6 +142,16 @@ function withCCChanSettings(settings: AppSettings): AppSettingsWithCCChan {
   const maybeSettings = settings as Partial<AppSettings>;
   return {
     ...settings,
+    theme: {
+      ...settings.theme,
+      shape: canonicalThemeShape(maybeSettings.theme?.shape),
+    },
+    terminal: {
+      ...settings.terminal,
+      taskQueueEnabled: typeof maybeSettings.terminal?.taskQueueEnabled === "boolean"
+        ? maybeSettings.terminal.taskQueueEnabled
+        : true,
+    },
     cliLaunchers: {
       ...DEFAULT_CLI_LAUNCHER_SETTINGS,
       ...maybeSettings.cliLaunchers,
@@ -183,6 +200,11 @@ function withCCChanSettings(settings: AppSettings): AppSettingsWithCCChan {
         ...maybeSettings.wallpaper?.music,
       },
     },
+    im: {
+      ...DEFAULT_IM_SETTINGS,
+      ...maybeSettings.im,
+      channels: maybeSettings.im?.channels ?? [],
+    },
     ccchan: {
       ...DEFAULT_CCCHAN_SETTINGS,
       ...maybeWithCCChan.ccchan,
@@ -227,7 +249,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const next = { ...current, terminal: { ...current.terminal, fontSize: clamped } };
     set({ settings: next });
 
-    // 再防抖落盘。停手 400ms 才写一次，滚轮过程中零 IPC。
+    // 再防抖落盘。停手 400ms 才写一次，快捷键连按过程中零 IPC。
     if (fontSizePersistTimer) clearTimeout(fontSizePersistTimer);
     fontSizePersistTimer = setTimeout(() => {
       fontSizePersistTimer = null;
@@ -252,6 +274,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     },
     theme: {
       mode: "dark",
+      shape: DEFAULT_THEME_SHAPE,
     },
     terminal: {
       fontSize: 15,
@@ -261,12 +284,17 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       scrollback: TERMINAL_SCROLLBACK_DEFAULT,
       themeMode: "followApp",
       rendererMode: "auto",
+      showContextUsage: true,
+      showStatusBar: true,
+      taskQueueEnabled: true,
+      pathLinksEnabled: true,
       shell: null,
       disableConptySanitize: null,
       resumeIdBackfillEnabled: null,
       daemonEnabled: true,
       daemonOrphanTtlMinutes: 1440,
       daemonOrphanReaperDisabled: false,
+      snapshotApplyKillEnabled: false,
       autoAdoptDaemonSessions: true,
       lowerSessionPriority: true,
       sessionCpuWeight: null,
@@ -277,6 +305,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         "toggle-fullscreen": "F11",
         "new-tab": "Ctrl+T",
         "close-tab": "Ctrl+W",
+        "reopen-closed-tab": "Ctrl+Shift+T",
         settings: "Ctrl+,",
         "command-palette": "Ctrl+K",
         "terminal-zoom-in": "Ctrl+=",
@@ -351,6 +380,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       mimoApiKey: "",
       mimoBaseUrl: "https://api.xiaomimimo.com/v1",
       mimoModel: "mimo-v2.5",
+      customApiKey: "",
+      customBaseUrl: "http://127.0.0.1:8080/v1",
+      customModel: "whisper-1",
+      customPreferWav: false,
       language: null,
       enableItn: false,
       maxRecordSeconds: 60,
@@ -362,5 +395,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     webAccess: DEFAULT_WEB_ACCESS_SETTINGS,
     orchestrator: DEFAULT_ORCHESTRATOR_SETTINGS,
     wallpaper: DEFAULT_WALLPAPER_SETTINGS,
+    im: DEFAULT_IM_SETTINGS,
   }),
 }));

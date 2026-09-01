@@ -2,25 +2,32 @@ import { useMemo, useEffect, useCallback, useRef, memo, useContext } from "react
 import { X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { handleErrorSilent } from "@/utils";
 import type { Panel as PanelType, Tab } from "@/types";
 import { useShallow } from "zustand/react/shallow";
-import { useDialogStore, usePanesStore, useFullscreenStore, useFileTreeStore, useWorkspacesStore } from "@/stores";
+import {
+  useActivityBarStore,
+  useDialogStore,
+  useFileTreeStore,
+  useFullscreenStore,
+  useModulePrefsStore,
+  usePanesStore,
+  useRightDockStore,
+  useSshMachineDialogStore,
+  useWorkspacesStore,
+} from "@/stores";
 import { terminalService, popOutTab } from "@/services";
 import { isTauriRuntime } from "@/services/runtime";
 import type { PopupTabData } from "@/services/popupWindowService";
 import { computeGlobalTabNumbers } from "@/lib/tabNumbering";
 import { LayoutVisibilityContext } from "@/contexts/LayoutVisibilityContext";
 import { collectTerminalLeaves } from "@/lib/paneSessions";
-import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
-} from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
-import { collectPanels } from "@/stores/paneTreeHelpers";
+import { collectPanels } from "@/lib/paneTree";
 import TabBar from "./TabBar";
 import PanelEmptyState from "./PanelEmptyState";
 import TabContentRenderer from "./TabContentRenderer";
 import { useTabClosing } from "./useTabClosing";
+import { useReportPaneVisibility } from "./useReportPaneVisibility";
+import { TabCloseConfirmDialog } from "./TabCloseConfirmDialog";
 import { useNewTabActions } from "./useNewTabActions";
 import type { TerminalViewHandle } from "./TerminalView";
 
@@ -53,7 +60,7 @@ export default memo(function Panel({ pane }: PanelProps) {
   // Action 选择器合并 + useShallow：浅比较避免对象引用变化导致的重渲染
   const {
     selectTab, togglePinTab, toggleStarTab, renameTab, addTab,
-    splitRight, splitDown, splitAndMoveTab, splitTerminalPane, closeTerminalPane,
+    splitRight, splitDown, splitAndMoveTab, splitTerminalPane, removeTerminalLeafInternal,
     moveTab, moveTabToLayoutPane,
     setActivePane, updateTabSession, reconnectTab,
     setTabDisconnected, markTabPoppedOut, isTabPoppedOut,
@@ -67,7 +74,7 @@ export default memo(function Panel({ pane }: PanelProps) {
     splitDown: s.splitDown,
     splitAndMoveTab: s.splitAndMoveTab,
     splitTerminalPane: s.splitTerminalPane,
-    closeTerminalPane: s.closeTerminalPane,
+    removeTerminalLeafInternal: s.removeTerminalLeafInternal,
     moveTab: s.moveTab,
     moveTabToLayoutPane: s.moveTabToLayoutPane,
     setActivePane: s.setActivePane,
@@ -91,12 +98,12 @@ export default memo(function Panel({ pane }: PanelProps) {
   // 关闭标签（含 pinned 保护、dirty 确认、会话回收）；close-tab 快捷键也走这里
   const {
     handleCloseTab, handleCloseTabsToLeft, handleCloseTabsToRight, handleCloseOtherTabs,
-    dirtyConfirmTabId, cancelDirtyConfirm, confirmCloseDirty,
-    dirtyConfirmBatchCount, cancelBatchConfirm, confirmBatchClose,
+    pendingGuards, cancelPendingClose, confirmPendingClose,
   } = useTabClosing(pane.id, pane.tabs, pane.activeTabId);
 
   const isActivePane = activePaneId === pane.id;
   const isFullscreenPanel = isFullscreen && fullscreenPaneId === pane.id;
+  const showTerminalStatusBar = true;
 
   const activeTab = useMemo(
     () => pane.tabs.find((t) => t.id === pane.activeTabId),
@@ -176,8 +183,23 @@ export default memo(function Panel({ pane }: PanelProps) {
     [pane.id, addTab, activeTab?.workspaceName, activeTab?.providerId, activeTab?.modelId, activeTab?.providerSelection, activeTab?.launchProfileId, activeTab?.workspacePath]
   );
 
-  const { handleAddBrowser, handleAddFile, handleAddFileExplorer } =
+  const { handleAddBrowser, handleAddDsh, handleAddFile, handleAddFileExplorer } =
     useNewTabActions(pane.id, activeTab);
+
+  const handleAddSsh = useCallback(() => {
+    useSshMachineDialogStore.getState().openAddDialog();
+    const sshPreference = useModulePrefsStore.getState().preferences.ssh;
+    if (sshPreference.position === "rightDock" && sshPreference.enabled) {
+      useRightDockStore.setState({ visible: true, activeView: "ssh" });
+      return;
+    }
+    useActivityBarStore.setState({
+      activeView: "ssh",
+      sidebarVisible: true,
+      appViewMode: "panes",
+      orchestrationOverlayOpen: false,
+    });
+  }, []);
 
   const handleSplitRight = useCallback(
     () => splitRight(pane.id),
@@ -222,17 +244,16 @@ export default memo(function Panel({ pane }: PanelProps) {
     splitTerminalPane(tabId, tab.activeTerminalPaneId, "down");
   }, [pane.tabs, splitTerminalPane]);
 
+  // 可见性双写：props 照旧传，同时写进单源 store。
+  useReportPaneVisibility(pane, layoutVisible, isActivePane);
+
+  // 关一格：回收与树操作统一交给 removeTerminalLeafInternal——它按当前树
+  // 重新定位该 leaf 并只杀这一格的会话（含 savedSessionId，改道前会漏）。
   const handleCloseTerminalPane = useCallback((tabId: string) => {
     const tab = pane.tabs.find((item) => item.id === tabId);
     if (tab?.contentType !== "terminal" || !tab.activeTerminalPaneId) return;
-    const activeLeaf = tab.terminalRootPane
-      ? findActiveTerminalSessionId(tab)
-      : null;
-    if (activeLeaf) {
-      terminalService.killSession(activeLeaf).catch((e) => handleErrorSilent(e, "kill session"));
-    }
-    closeTerminalPane(tabId, tab.activeTerminalPaneId);
-  }, [closeTerminalPane, pane.tabs]);
+    removeTerminalLeafInternal(tabId, tab.activeTerminalPaneId, "user-close");
+  }, [removeTerminalLeafInternal, pane.tabs]);
 
   const handleFullscreen = useCallback(
     (tabId: string) => enterFullscreen(pane.id, tabId),
@@ -418,10 +439,14 @@ export default memo(function Panel({ pane }: PanelProps) {
             onTogglePin={handleTogglePin}
             onToggleStar={handleToggleStar}
             onRename={handleRename}
-            onAdd={handleAddTab}
-            onAddBrowser={handleAddBrowser}
-            onAddFile={handleAddFile}
-            onAddFileExplorer={handleAddFileExplorer}
+            newTab={{
+              onAdd: handleAddTab,
+              onAddBrowser: handleAddBrowser,
+              onAddDsh: handleAddDsh,
+              onAddFile: handleAddFile,
+              onAddFileExplorer: handleAddFileExplorer,
+              onAddSsh: handleAddSsh,
+            }}
             onSplitRight={handleSplitRight}
             onSplitDown={handleSplitDown}
             onFullscreen={handleFullscreen}
@@ -459,9 +484,8 @@ export default memo(function Panel({ pane }: PanelProps) {
           >
             <TabContentRenderer
               tab={tab}
-              isVisible={layoutVisible && tab.id === pane.activeTabId}
-              isActive={layoutVisible && tab.id === pane.activeTabId && isActivePane}
               layoutActive={layoutVisible}
+              showTerminalStatusBar={showTerminalStatusBar}
               paneId={pane.id}
               isPoppedOut={isTabPoppedOut(tab.id)}
               onSessionCreated={(sid, terminalPaneId) => handleSessionCreated(tab.id, sid, terminalPaneId)}
@@ -496,43 +520,12 @@ export default memo(function Panel({ pane }: PanelProps) {
         </div>
       )}
 
-      {/* Dirty tab 单个关闭确认 */}
-      <Dialog open={dirtyConfirmTabId !== null} onOpenChange={cancelDirtyConfirm}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("unsavedChanges")}</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-muted-foreground py-2">{t("unsavedChangesDesc")}</p>
-          <DialogFooter>
-            <Button variant="secondary" onClick={cancelDirtyConfirm}>
-              {t("cancel", { ns: "common" })}
-            </Button>
-            <Button variant="destructive" onClick={confirmCloseDirty}>
-              {t("discardAndClose")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Dirty tab 批量关闭确认 */}
-      <Dialog open={dirtyConfirmBatchCount !== null} onOpenChange={cancelBatchConfirm}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("unsavedChanges")}</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-muted-foreground py-2">
-            {t("unsavedTabsCount", { count: dirtyConfirmBatchCount ?? 0 })}
-          </p>
-          <DialogFooter>
-            <Button variant="secondary" onClick={cancelBatchConfirm}>
-              {t("cancel", { ns: "common" })}
-            </Button>
-            <Button variant="destructive" onClick={confirmBatchClose}>
-              {t("discardAndClose")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 关闭确认：agent 忙碌 / 编辑器未保存，条目由 planTabDestroy 聚合 */}
+      <TabCloseConfirmDialog
+        guards={pendingGuards}
+        onCancel={cancelPendingClose}
+        onConfirm={confirmPendingClose}
+      />
     </div>
   );
 });

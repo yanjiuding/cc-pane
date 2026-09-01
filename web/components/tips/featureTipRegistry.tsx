@@ -1,4 +1,5 @@
 import type { ComponentType } from "react";
+import { navigateToSettings } from "@/components/settings/settingsNavigation";
 import { MODULE_REGISTRY, type ModuleId } from "@/modules/registry";
 import {
   useActivityBarStore,
@@ -14,11 +15,11 @@ import {
   BrowserTabVisual,
   CommandPaletteVisual,
   DispatchOrchestrationVisual,
+  InterfaceShapesVisual,
   LauncherVisual,
   LayoutSwitcherVisual,
   MiniModeVisual,
   RightDockVisual,
-  SkillsVisual,
   WorktreeIsolationVisual,
 } from "./featureTipVisuals";
 
@@ -28,6 +29,7 @@ export interface FeatureTipDefinition {
   titleKey: string;
   bodyKey: string;
   bodyUnboundKey?: string;
+  actionLabelKey?: string;
   /**
    * 落点教程，仓库相对路径（如 `docs/guide/12-leader-worker.md`）。
    * 渲染成左栏的「查看教程」链接，打开方式见 openGuideDoc.ts。
@@ -89,10 +91,8 @@ function openAiPanelModule(): void {
   module?.open(useModulePrefsStore.getState().preferences.aiPanel.position);
 }
 
-function openSkillsPage(): void {
-  const activity = useActivityBarStore.getState();
-  activity.setResourcesTab("skills");
-  activity.setAppViewMode("resources");
+function openOrchestrationModule(): void {
+  MODULE_REGISTRY.find((module) => module.id === "orchestration")?.open("rightDock");
 }
 
 function shortcutTip(
@@ -125,6 +125,18 @@ export const FEATURE_TIPS: readonly FeatureTipDefinition[] = [
     visual: LayoutSwitcherVisual,
     weight: 2,
   }),
+  {
+    id: "interface-shapes",
+    titleKey: "featureTips.interfaceShapes.title",
+    bodyKey: "featureTips.interfaceShapes.body",
+    actionLabelKey: "featureTips.interfaceShapes.action",
+    visual: InterfaceShapesVisual,
+    tryAction: () => navigateToSettings({
+      paneId: "theme",
+      targetSectionId: "theme-shape",
+    }),
+    weight: 2,
+  },
   shortcutTip({
     id: "mini-mode",
     actionId: "toggle-mini-mode",
@@ -151,7 +163,7 @@ export const FEATURE_TIPS: readonly FeatureTipDefinition[] = [
     guidePath: "docs/guide/12-leader-worker.md",
     visual: DispatchOrchestrationVisual,
     // 任务编排面板就是盯 worker 的地方；没有项目就没有可派的活。
-    tryAction: () => useActivityBarStore.getState().openOrchestrationOverlay(),
+    tryAction: openOrchestrationModule,
     eligible: () => isModuleEnabled("orchestration") && hasAnyProject(),
     weight: 4,
   },
@@ -173,18 +185,6 @@ export const FEATURE_TIPS: readonly FeatureTipDefinition[] = [
     visual: AiPanelVisual,
     tryAction: openAiPanelModule,
     eligible: () => isModuleEnabled("aiPanel"),
-    weight: 2,
-  },
-  {
-    id: "skills",
-    titleKey: "featureTips.skills.title",
-    bodyKey: "featureTips.skills.body",
-    guidePath: "docs/guide/18-skills.md",
-    visual: SkillsVisual,
-    // 资源中心 → Skills 的「内置 CC-Panes Skills」是完整清单；
-    // 运行配置里那份勾选清单只有 4 条，不能往那儿指。
-    tryAction: openSkillsPage,
-    eligible: () => isModuleEnabled("resources"),
     weight: 2,
   },
   {

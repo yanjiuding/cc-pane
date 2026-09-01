@@ -3,8 +3,9 @@
 use crate::{
     build_guarded_hook_command, is_guarded_hook_command, resolve_executable, CcPaneEvent,
     CliAdapterContext, CliCommandResult, CliToolAdapter, CliToolCapabilities, CliToolInfo,
-    HookCommandShell, NativeHookBinding, ProjectHookDefinition, ProjectHookStatus, ToolKind,
-    ToolMatcher,
+    HookCommandShell, NativeHookBinding, PermissionRequestCapability,
+    PermissionRequestValidationError, ProjectHookDefinition, ProjectHookStatus,
+    StructuredPermissionRequest, ToolKind, ToolMatcher,
 };
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
@@ -16,6 +17,25 @@ use tracing::{info, warn};
 const HOOK_BINARY_NAME: &str = "cc-panes-cli-hook";
 const LEGACY_HOOK_BINARY_NAME: &str = "cc-panes-hook";
 const LEGACY_PYTHON_FILES: &[&str] = &["ccpanes-inject.py", "ccpanes-plan-archive.py"];
+const PROVIDER_SETTINGS_PREFIX: &str = "claude-provider-";
+const PROVIDER_ENV_RESET_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "AWS_REGION",
+    "AWS_PROFILE",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+];
+const MODEL_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
 
 struct HookDef {
     name: &'static str,
@@ -92,7 +112,14 @@ const HOOK_DEFS: &[HookDef] = &[
         name: "state-waiting-input",
         subcommand: "waiting-input",
         event: "Notification",
-        matcher: "permission_prompt|elicitation_dialog|elicitation_complete|elicitation_response|idle_prompt",
+        // 只收「agent 真的被挡住、在等人拍板」的两类。三类历史误收已移除：
+        //   idle_prompt          —— 输入框闲置 60s 才发，是「人走开了」不是「agent 卡住了」；
+        //                           turn_end 已经通知过一次，这条纯属第二次打扰。
+        //   elicitation_complete —— 对话框**结束**事件，语义与 WaitingInput 相反；
+        //   elicitation_response —— 用户**已回答**事件，同上。
+        // 后两类会在人答完之后把会话重新标成 WaitingInput（状态卡住 + 再弹一条），
+        // 一次问答因此至少产出两条通知。清除靠后续正常事件（tool-before/turn-end）自然推进。
+        matcher: "permission_prompt|elicitation_dialog",
         timeout: 5,
         label: "State: waiting input",
     },
@@ -112,11 +139,28 @@ const HOOK_DEFS: &[HookDef] = &[
         timeout: 5,
         label: "State: session end",
     },
+    HookDef {
+        name: "task-queue-permission-request",
+        subcommand: "permission-request",
+        event: "PermissionRequest",
+        matcher: "",
+        timeout: 5,
+        label: "Task queue: permission request",
+    },
 ];
 
 pub struct ClaudeAdapter {
     info: CliToolInfo,
     caps: CliToolCapabilities,
+}
+
+fn validated_permission_string(payload: &serde_json::Value, key: &str) -> Option<String> {
+    let value = payload.get(key)?.as_str()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed != value {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 impl ClaudeAdapter {
@@ -140,6 +184,14 @@ impl ClaudeAdapter {
                 supports_workspace: true,
                 supports_project_hooks: true,
                 supports_issued_session_id: true,
+                supports_rpc: false,
+                supports_structured_result: false,
+                supports_yolo: true,
+                supports_orchestrated_launch: true,
+                // effort 经 MAX_THINKING_TOKENS env 注入；verbose/maxTurns 有原生 flag
+                supports_effort_option: true,
+                supports_verbose_option: true,
+                supports_max_turns_option: true,
                 compatible_provider_types: vec![
                     "anthropic".into(),
                     "bedrock".into(),
@@ -153,6 +205,64 @@ impl ClaudeAdapter {
 
     fn push_yolo_mode_arg(args: &mut Vec<String>) {
         args.push("--dangerously-skip-permissions".to_string());
+    }
+
+    fn cleanup_stale_provider_settings(data_dir: &Path, current_file: &str) {
+        let Ok(entries) = fs::read_dir(data_dir) else {
+            return;
+        };
+        let cutoff = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(PROVIDER_SETTINGS_PREFIX)
+                && name.ends_with(".json")
+                && name != current_file
+                && entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|modified| modified < cutoff)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn generate_provider_settings(ctx: &CliAdapterContext) -> Result<Option<String>> {
+        let Some(value) = ctx.adapter_options.get(crate::MANAGED_PROVIDER_ENV_OPTION) else {
+            return Ok(None);
+        };
+        let mut env: HashMap<String, String> = serde_json::from_value(value.clone())
+            .context("managed Claude Provider environment is invalid")?;
+        if env.is_empty() {
+            return Ok(None);
+        }
+
+        // Claude loads user settings after process creation. Explicitly reset all routing keys,
+        // then apply the selected Provider and model through command-line settings precedence.
+        for key in PROVIDER_ENV_RESET_KEYS {
+            env.entry((*key).to_string()).or_default();
+        }
+        let model = ctx.model_id().unwrap_or_default().to_string();
+        // 如果 Provider 模型有 `contextSize`（如 `"1m"` / `"500k"`），按 ccpanel 规则
+        // 给 ANTHROPIC_MODEL 拼 `[<size>]` 后缀——Claude Code 看到后缀才会用真实窗口
+        // 而非 200k 默认；空 / `"200k"`（默认）/ `"custom"` 不拼（与 ccpanel
+        // `apply_context_size_suffix` 同源）。其他 CLI（codex/opencode/...）不解析
+        // 后缀，故只在 claude 注入。
+        let model = match (ctx.context_size(), model.is_empty()) {
+            (Some(cs), false) => crate::context_size::apply_context_size_suffix(&model, &cs),
+            _ => model,
+        };
+        for key in MODEL_ENV_KEYS {
+            env.insert((*key).to_string(), model.clone());
+        }
+
+        let file_name = format!("{PROVIDER_SETTINGS_PREFIX}{}.json", ctx.session_id);
+        let settings_path = ctx.data_dir.join(&file_name);
+        Self::cleanup_stale_provider_settings(&ctx.data_dir, &file_name);
+        let content = serde_json::to_vec(&serde_json::json!({ "env": env }))?;
+        crate::atomic_file::write_atomic(&settings_path, content)?;
+        Ok(Some(settings_path.to_string_lossy().into_owned()))
     }
 
     /// 生成 MCP 配置文件，返回路径
@@ -393,7 +503,15 @@ impl ClaudeAdapter {
     fn read_settings(settings_path: &Path) -> Result<serde_json::Value> {
         if settings_path.exists() {
             let content = fs::read_to_string(settings_path)?;
-            Ok(serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({})))
+            // 解析失败必须中止 sync，绝不能回退空对象——那会在随后的 write 里
+            // 把用户整份 settings.local.json（含 permissions）静默清空。
+            // 宁可这次 hook 缺席，也不能吞掉用户配置。
+            serde_json::from_str(&content).with_context(|| {
+                format!(
+                    "failed to parse {} (refusing to overwrite user settings)",
+                    settings_path.display()
+                )
+            })
         } else {
             Ok(serde_json::json!({}))
         }
@@ -403,7 +521,9 @@ impl ClaudeAdapter {
         if let Some(parent) = settings_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(settings_path, serde_json::to_string_pretty(settings)?)?;
+        // 原子写：settings.local.json 是 read-modify-write 的用户文件，
+        // 裸 fs::write 在并发/中断下会留半截 JSON（对齐用户全局路径的纪律）
+        crate::fs_atomic::write_atomic(settings_path, serde_json::to_string_pretty(settings)?)?;
         Ok(())
     }
 
@@ -784,6 +904,38 @@ impl CliToolAdapter for ClaudeAdapter {
         &self.caps
     }
 
+    fn permission_request_capability(&self) -> Option<PermissionRequestCapability> {
+        Some(PermissionRequestCapability::ClaudeSynchronousHook)
+    }
+
+    fn validate_permission_request(
+        &self,
+        payload: &serde_json::Value,
+    ) -> std::result::Result<StructuredPermissionRequest, PermissionRequestValidationError> {
+        let event = payload
+            .get("hook_event_name")
+            .and_then(serde_json::Value::as_str);
+        if event != Some("PermissionRequest") {
+            return Err(PermissionRequestValidationError::UnsupportedEvent);
+        }
+
+        let tool_use_id = validated_permission_string(payload, "tool_use_id")
+            .ok_or(PermissionRequestValidationError::MissingToolUseId)?;
+        let tool_name = validated_permission_string(payload, "tool_name")
+            .ok_or(PermissionRequestValidationError::MissingToolName)?;
+        let tool_input = payload
+            .get("tool_input")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or(PermissionRequestValidationError::InvalidToolInput)?;
+
+        Ok(StructuredPermissionRequest {
+            tool_use_id,
+            tool_name,
+            tool_input,
+        })
+    }
+
     fn detect(&self) -> CliToolInfo {
         let mut info = self.info().clone();
         match Self::resolve_claude_path() {
@@ -840,6 +992,15 @@ impl CliToolAdapter for ClaudeAdapter {
         hook_binary_path: Option<&Path>,
         desired: &HashMap<String, bool>,
     ) -> Result<()> {
+        // settings.local.json 是 read-modify-write：多 pane 同项目并发启动会
+        // 互相覆盖（丢 hook 条目）。进程内锁对齐 codex TRUST_CONFIG_WRITE_LOCK。
+        use std::sync::{Mutex, OnceLock};
+        static SETTINGS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = SETTINGS_WRITE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| anyhow!("Claude settings write lock is poisoned"))?;
+
         let settings_path = Self::get_settings_path(project_path);
         let mut settings = Self::read_settings(&settings_path)?;
 
@@ -871,7 +1032,7 @@ impl CliToolAdapter for ClaudeAdapter {
                         "type": "command",
                         "command": command,
                         "timeout": def.timeout,
-                        "async": true
+                        "async": def.event != "PermissionRequest"
                     }]
                 });
                 Self::merge_ccpanes_hook_entry(hooks_obj, def, entry);
@@ -959,6 +1120,10 @@ impl CliToolAdapter for ClaudeAdapter {
         let mut args = Vec::new();
 
         crate::push_model_arg(&mut args, ctx);
+        if let Some(settings_path) = Self::generate_provider_settings(ctx)? {
+            args.push("--settings".to_string());
+            args.push(settings_path);
+        }
 
         // Resume（claude --resume 复用原会话 id，无需重新发号/捕获）
         if let Some(ref rid) = ctx.resume_id {
@@ -1001,6 +1166,17 @@ impl CliToolAdapter for ClaudeAdapter {
         if let Some(ref prompt) = ctx.append_system_prompt {
             args.push("--append-system-prompt".to_string());
             args.push(prompt.clone());
+        }
+
+        // CC-Panes 内置 skill 按会话挂载：每个根目录本身是一个合法 Claude 插件
+        // （`<root>/.claude-plugin/plugin.json` + `<root>/skills/<name>/SKILL.md`），
+        // 因此不需要向 ~/.claude/skills 复制任何东西。
+        for plugin_dir in &ctx.skill_mount_paths {
+            let plugin_dir = plugin_dir.trim();
+            if !plugin_dir.is_empty() {
+                args.push("--plugin-dir".to_string());
+                args.push(plugin_dir.to_string());
+            }
         }
 
         if ctx.yolo_mode {
@@ -1063,7 +1239,12 @@ impl CliToolAdapter for ClaudeAdapter {
         Ok(CliCommandResult {
             command,
             args,
-            env_remove: vec!["CLAUDECODE".to_string()],
+            env_remove: vec![
+                "CLAUDECODE".to_string(),
+                // app 若被从 Claude 会话内启动，此标记会穿透到每个 PTY，
+                // 新会话被误判为子会话并关闭 transcript 保存
+                "CLAUDE_CODE_CHILD_SESSION".to_string(),
+            ],
             env_inject,
         })
     }
@@ -1075,16 +1256,16 @@ impl CliToolAdapter for ClaudeAdapter {
 
     fn map_cc_pane_event(&self, event: &CcPaneEvent) -> Option<NativeHookBinding> {
         match event {
-            CcPaneEvent::SessionInit => Some(NativeHookBinding::new("SessionStart", Some("startup"), 10)),
+            CcPaneEvent::SessionInit => {
+                Some(NativeHookBinding::new("SessionStart", Some("startup"), 10))
+            }
             CcPaneEvent::SessionResume => Some(NativeHookBinding::new(
                 "SessionStart",
                 Some("resume|compact"),
                 10,
             )),
             CcPaneEvent::SessionEnd => Some(NativeHookBinding::new("SessionEnd", None, 5)),
-            CcPaneEvent::PromptBefore => {
-                Some(NativeHookBinding::new("UserPromptSubmit", None, 10))
-            }
+            CcPaneEvent::PromptBefore => Some(NativeHookBinding::new("UserPromptSubmit", None, 10)),
             CcPaneEvent::ToolBefore(matcher) => Some(NativeHookBinding::new(
                 "PreToolUse",
                 self.render_cc_pane_tool_matcher(matcher).as_deref(),
@@ -1101,9 +1282,10 @@ impl CliToolAdapter for ClaudeAdapter {
                 Some("manual|auto"),
                 15,
             )),
+            // 与 HOOK_DEFS 的 state-waiting-input 保持同一口径（那里有为什么只留两类的说明）。
             CcPaneEvent::WaitingInput => Some(NativeHookBinding::new(
                 "Notification",
-                Some("permission_prompt|elicitation_dialog|elicitation_complete|elicitation_response|idle_prompt"),
+                Some("permission_prompt|elicitation_dialog"),
                 5,
             )),
             CcPaneEvent::Error => Some(NativeHookBinding::new("StopFailure", None, 5)),
@@ -1135,6 +1317,41 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    /// 内置 skill 以插件目录形式按会话挂载，不复制任何东西到 ~/.claude/skills。
+    #[test]
+    fn build_command_mounts_skills_as_plugin_dirs() {
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = test_context(Some("/test-bin/claude"));
+        ctx.skill_mount_paths = vec![
+            "/ccpanes/builtin".to_string(),
+            "  ".to_string(),
+            "/ccpanes/extra".to_string(),
+        ];
+
+        let result = adapter.build_command(&ctx).expect("build command");
+        let mounts: Vec<&String> = result
+            .args
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index > 0 && result.args[index - 1] == "--plugin-dir")
+            .map(|(_, value)| value)
+            .collect();
+
+        assert_eq!(
+            mounts,
+            vec!["/ccpanes/builtin", "/ccpanes/extra"],
+            "blank entries must be skipped"
+        );
+    }
+
+    #[test]
+    fn build_command_without_skill_mounts_emits_no_plugin_dir() {
+        let adapter = ClaudeAdapter::new();
+        let ctx = test_context(Some("/test-bin/claude"));
+        let result = adapter.build_command(&ctx).expect("build command");
+        assert!(!result.args.iter().any(|arg| arg == "--plugin-dir"));
+    }
+
     fn test_context(executable_override: Option<&str>) -> CliAdapterContext {
         CliAdapterContext {
             session_id: "test-session".to_string(),
@@ -1156,7 +1373,31 @@ mod tests {
             shared_mcp_urls: HashMap::new(),
             allowed_mcp_server_ids: Vec::new(),
             disable_unlisted_mcp_servers: false,
+            skill_mount_paths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn sync_project_hooks_aborts_on_corrupted_settings_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let project_path = dir.path();
+        let hook_binary = project_path.join("cc-panes-cli-hook");
+        fs::write(&hook_binary, b"hook").unwrap();
+        let settings_path = project_path.join(".claude").join("settings.local.json");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        // 半截 JSON（模拟并发写坏/手改坏）——绝不能被静默重置成 {}
+        let corrupted = "{ \"permissions\": { \"allow\": [\"Bash\"";
+        fs::write(&settings_path, corrupted).unwrap();
+
+        let adapter = ClaudeAdapter::new();
+        let result = adapter.sync_project_hooks(project_path, Some(&hook_binary), &HashMap::new());
+
+        assert!(result.is_err(), "corrupted settings must abort the sync");
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            corrupted,
+            "user settings file must be left untouched"
+        );
     }
 
     #[test]
@@ -1191,7 +1432,7 @@ mod tests {
         // session-init / session-resume 子命令出现
         assert!(content.contains("session-init"));
         assert!(content.contains("session-resume"));
-        // 存在性守卫按宿主平台生成:Windows 是 cmd.exe if exist,Unix 是 if [ -x
+        // 存在性守卫按宿主平台生成:Windows 是 if exist,Unix 是 if [ -x
         if cfg!(windows) {
             assert!(content.contains("if exist"));
         } else {
@@ -1213,6 +1454,28 @@ mod tests {
         assert!(!plan.enabled);
         assert!(session.supported);
         assert!(plan.supported);
+    }
+
+    #[test]
+    fn unattended_permission_request_hook_is_registered_synchronously() {
+        let dir = tempdir().unwrap();
+        let project_path = dir.path();
+        let hook_binary = project_path.join("cc-panes-cli-hook");
+        fs::write(&hook_binary, b"hook").unwrap();
+
+        ClaudeAdapter::new()
+            .sync_project_hooks(project_path, Some(&hook_binary), &HashMap::new())
+            .unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(project_path.join(".claude/settings.local.json")).unwrap(),
+        )
+        .unwrap();
+        let hook = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(hook["async"], false);
+        assert!(hook["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("permission-request")));
     }
 
     #[test]
@@ -1351,6 +1614,264 @@ mod tests {
             .expect("prompt separator present");
         assert!(model_pos < resume_pos);
         assert!(resume_pos < prompt_pos);
+    }
+
+    #[test]
+    fn managed_settings_appends_context_size_suffix_to_anthropic_model() {
+        // Provider 模型配 `contextSize: "1m"` 时，managed_settings 里 ANTHROPIC_MODEL 必须
+        // 变成 `"<model>[1m]"`——否则 Claude Code 不认这个 model 强制 200k + 报错。
+        let dir = tempdir().unwrap();
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = managed_provider_context(
+            dir.path(),
+            serde_json::json!({
+                "ANTHROPIC_API_KEY": "k",
+                "ANTHROPIC_BASE_URL": "https://p.test",
+            }),
+        );
+        ctx.adapter_options.insert(
+            "__ccpanesModelId".to_string(),
+            serde_json::json!("MiniMax-M3-highspeed"),
+        );
+        ctx.adapter_options
+            .insert("__ccpanesContextSize".to_string(), serde_json::json!("1m"));
+
+        let result = adapter.build_command(&ctx).unwrap();
+        let settings = managed_settings(&result);
+
+        // ANTHROPIC_MODEL 必须带 [1m] 后缀；CLAUDE_CODE_SUBAGENT_MODEL 同样
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_MODEL"),
+            Some(&serde_json::json!("MiniMax-M3-highspeed[1m]"))
+        );
+        assert_eq!(
+            settings.pointer("/env/CLAUDE_CODE_SUBAGENT_MODEL"),
+            Some(&serde_json::json!("MiniMax-M3-highspeed[1m]"))
+        );
+    }
+
+    #[test]
+    fn managed_settings_skips_suffix_for_baseline_or_custom_context_size() {
+        // 200k / 空 / "custom" 都不拼后缀——和 ccpanel 行为对齐
+        for (size, label) in [
+            (Some("200k"), "baseline"),
+            (Some("custom"), "custom"),
+            (None, "missing"),
+        ] {
+            let dir = tempdir().unwrap();
+            let adapter = ClaudeAdapter::new();
+            let mut ctx = managed_provider_context(
+                dir.path(),
+                serde_json::json!({
+                    "ANTHROPIC_API_KEY": "k",
+                    "ANTHROPIC_BASE_URL": "https://p.test",
+                }),
+            );
+            ctx.adapter_options.insert(
+                "__ccpanesModelId".to_string(),
+                serde_json::json!("MiniMax-M3-highspeed"),
+            );
+            if let Some(s) = size {
+                ctx.adapter_options
+                    .insert("__ccpanesContextSize".to_string(), serde_json::json!(s));
+            }
+
+            let result = adapter.build_command(&ctx).unwrap();
+            let settings = managed_settings(&result);
+            assert_eq!(
+                settings.pointer("/env/ANTHROPIC_MODEL"),
+                Some(&serde_json::json!("MiniMax-M3-highspeed")),
+                "case={label} size={size:?}: must NOT append suffix"
+            );
+        }
+    }
+
+    #[test]
+    fn build_command_overrides_user_routing_with_managed_provider_settings() {
+        let dir = tempdir().unwrap();
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = test_context(Some(r"C:\Tools\claude.exe"));
+        ctx.data_dir = dir.path().to_path_buf();
+        ctx.adapter_options.insert(
+            "__ccpanesModelId".to_string(),
+            serde_json::json!("claude-sonnet-5"),
+        );
+        ctx.adapter_options.insert(
+            crate::MANAGED_PROVIDER_ENV_OPTION.to_string(),
+            serde_json::json!({
+                "ANTHROPIC_API_KEY": "provider-secret",
+                "ANTHROPIC_BASE_URL": "https://provider.example.test"
+            }),
+        );
+
+        let result = adapter.build_command(&ctx).unwrap();
+        let settings_pos = result
+            .args
+            .iter()
+            .position(|arg| arg == "--settings")
+            .expect("managed settings argument present");
+        let settings_path = PathBuf::from(&result.args[settings_pos + 1]);
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(settings_path).unwrap()).unwrap();
+
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_BASE_URL"),
+            Some(&serde_json::json!("https://provider.example.test"))
+        );
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_MODEL"),
+            Some(&serde_json::json!("claude-sonnet-5"))
+        );
+        assert_eq!(
+            settings.pointer("/env/CLAUDE_CODE_SUBAGENT_MODEL"),
+            Some(&serde_json::json!("claude-sonnet-5"))
+        );
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_AUTH_TOKEN"),
+            Some(&serde_json::json!(""))
+        );
+        assert!(result
+            .args
+            .iter()
+            .all(|arg| !arg.contains("provider-secret")));
+    }
+
+    /// 读出 build_command 写下的那份 managed settings。
+    fn managed_settings(result: &CliCommandResult) -> serde_json::Value {
+        let settings_pos = result
+            .args
+            .iter()
+            .position(|arg| arg == "--settings")
+            .expect("managed settings argument present");
+        serde_json::from_str(&fs::read_to_string(&result.args[settings_pos + 1]).unwrap()).unwrap()
+    }
+
+    fn managed_provider_context(dir: &Path, env: serde_json::Value) -> CliAdapterContext {
+        let mut ctx = test_context(Some(r"C:\Tools\claude.exe"));
+        ctx.data_dir = dir.to_path_buf();
+        ctx.adapter_options.insert(
+            "__ccpanesModelId".to_string(),
+            serde_json::json!("claude-sonnet-5"),
+        );
+        ctx.adapter_options
+            .insert(crate::MANAGED_PROVIDER_ENV_OPTION.to_string(), env);
+        ctx
+    }
+
+    /// 路由键必须**逐个**出现且为空串。漏掉任何一个，用户 shell 里残留的
+    /// 那个变量就会活下来——表现是「切了 Provider 但请求还打到旧网关」，
+    /// 且只在设了该变量的机器上复现。穷举而非抽查，防新增键漏接。
+    #[test]
+    fn managed_settings_resets_every_provider_routing_key() {
+        let dir = tempdir().unwrap();
+        let adapter = ClaudeAdapter::new();
+        let ctx = managed_provider_context(
+            dir.path(),
+            serde_json::json!({ "ANTHROPIC_BASE_URL": "https://provider.example.test" }),
+        );
+
+        let settings = managed_settings(&adapter.build_command(&ctx).unwrap());
+
+        for key in PROVIDER_ENV_RESET_KEYS {
+            let value = settings
+                .pointer(&format!("/env/{key}"))
+                .unwrap_or_else(|| panic!("路由键 {key} 缺失：用户环境里的残留值会活下来"));
+            if *key == "ANTHROPIC_BASE_URL" {
+                // 显式给了值的键走下一条用例，这里只确认没被清空
+                assert_eq!(value, &serde_json::json!("https://provider.example.test"));
+            } else {
+                assert_eq!(value, &serde_json::json!(""), "路由键 {key} 未被重置为空串");
+            }
+        }
+    }
+
+    /// `or_default` 与 `insert` 的不对称是刻意的，两个方向各钉一条：
+    /// 路由键用 `or_default`（**不覆盖**用户显式值——那是用户选的 Provider），
+    /// 模型键用 `insert`（**强制覆盖**——模型由 CC-Panes 的选择决定，
+    /// Provider 配置里带的模型不算数）。写反任一边都是静默的行为错误。
+    #[test]
+    fn managed_settings_keep_explicit_routing_values_but_force_model_keys() {
+        let dir = tempdir().unwrap();
+        let adapter = ClaudeAdapter::new();
+        let ctx = managed_provider_context(
+            dir.path(),
+            serde_json::json!({
+                "ANTHROPIC_API_KEY": "provider-secret",
+                "ANTHROPIC_BASE_URL": "https://provider.example.test",
+                "AWS_REGION": "us-west-2",
+                // Provider 环境里自带的模型：必须被 CC-Panes 选定的模型顶掉
+                "ANTHROPIC_MODEL": "model-from-provider-config",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "subagent-from-provider-config",
+            }),
+        );
+
+        let settings = managed_settings(&adapter.build_command(&ctx).unwrap());
+
+        // 路由键：显式值原样保留
+        assert_eq!(
+            settings.pointer("/env/ANTHROPIC_API_KEY"),
+            Some(&serde_json::json!("provider-secret"))
+        );
+        assert_eq!(
+            settings.pointer("/env/AWS_REGION"),
+            Some(&serde_json::json!("us-west-2")),
+            "or_default 不得覆盖用户显式给的路由值"
+        );
+        // 模型键：一律被覆盖成 CC-Panes 选定的模型
+        for key in MODEL_ENV_KEYS {
+            assert_eq!(
+                settings.pointer(&format!("/env/{key}")),
+                Some(&serde_json::json!("claude-sonnet-5")),
+                "模型键 {key} 必须被强制覆盖"
+            );
+        }
+    }
+
+    /// 清理只该删「旧的、别人的」那份。
+    ///
+    /// 误删当前会话的文件 = 该会话的 `--settings` 指向不存在的路径，Claude 启动
+    /// 即失败；误删别的**活着**的会话的文件 = 把另一个正在跑的会话打挂。
+    /// 三个维度各造一份：新的（未过期）、旧的（过期）、当前会话的（旧但在用）。
+    #[test]
+    fn cleanup_stale_provider_settings_only_removes_expired_foreign_files() {
+        let dir = tempdir().unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+
+        let fresh = dir
+            .path()
+            .join(format!("{PROVIDER_SETTINGS_PREFIX}fresh.json"));
+        let stale = dir
+            .path()
+            .join(format!("{PROVIDER_SETTINGS_PREFIX}stale.json"));
+        let current_name = format!("{PROVIDER_SETTINGS_PREFIX}current.json");
+        let current = dir.path().join(&current_name);
+        // 前缀不匹配的无关文件：不归我们管，绝不能顺手删（哪怕更旧）
+        let unrelated = dir.path().join("unrelated-old.json");
+
+        for path in [&fresh, &stale, &current, &unrelated] {
+            fs::write(path, b"{}").unwrap();
+        }
+        for path in [&stale, &current, &unrelated] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        ClaudeAdapter::cleanup_stale_provider_settings(dir.path(), &current_name);
+
+        assert!(fresh.exists(), "未过期的文件不得删——可能属于刚启动的会话");
+        assert!(
+            current.exists(),
+            "当前会话的文件被删 = 本次启动的 --settings 指向空路径"
+        );
+        assert!(unrelated.exists(), "前缀不匹配的文件不归本清理器管");
+        assert!(
+            !stale.exists(),
+            "过期的他人文件应被回收，否则 per-session 文件无限堆积"
+        );
     }
 
     #[test]
@@ -1728,8 +2249,26 @@ mod tests {
 
         let b = a.map_cc_pane_event(&CcPaneEvent::WaitingInput).unwrap();
         assert_eq!(b.event, "Notification");
-        // WaitingInput 匹配多种通知类型
-        assert!(b.matcher.as_deref().unwrap().contains("permission_prompt"));
+        // WaitingInput 只收「agent 真被挡住」的两类；下面三类是历史误收，锁死不许回来：
+        // idle_prompt = 人走开（非 agent 阻塞），elicitation_complete/response = 已答完（语义相反）
+        let matcher = b.matcher.as_deref().unwrap();
+        assert_eq!(matcher, "permission_prompt|elicitation_dialog");
+        for noisy in [
+            "idle_prompt",
+            "elicitation_complete",
+            "elicitation_response",
+        ] {
+            assert!(
+                !matcher.contains(noisy),
+                "误报源 {noisy} 不得重新混入 WaitingInput"
+            );
+        }
+        // HOOK_DEFS 与 map_cc_pane_event 必须同口径，否则装出去的 hook 与运行期判定打架
+        let hook_def = HOOK_DEFS
+            .iter()
+            .find(|def| def.name == "state-waiting-input")
+            .expect("state-waiting-input hook def");
+        assert_eq!(hook_def.matcher, matcher);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 import type { Terminal } from "@xterm/xterm";
 
+import { registerCheckpointRequest } from "@/services/terminalCheckpoint";
+import { getRecoverySnapshot } from "@/services/terminalRecovery";
 import { terminalService } from "@/services/terminalService";
 import { getErrorMessage } from "@/utils";
+import { captureAndUploadCheckpoint, type CheckpointSerializer } from "./terminalCheckpointUpload";
 import {
   createTerminalOutputHandler,
   flushHiddenOutputBeforeExit,
@@ -14,6 +17,8 @@ interface RefValue<T> {
   current: T;
 }
 type BindingLogger = (event: string, payload?: Record<string, unknown>) => void;
+export type HiddenWriteFlushOutcome = "ready" | "resync";
+type TerminalResyncHandler = () => Promise<void>;
 
 export interface PendingSessionExit {
   sessionId: string;
@@ -76,6 +81,8 @@ export function createTerminalExitHandler({
 
 export interface BindTerminalSessionCallbacksOptions {
   terminalInstanceRef: RefValue<Terminal | null>;
+  /** 拍照用 serialize addon（M3b-2 daemon 补拍触发点）；不传 = 本视图不响应补拍。 */
+  serializeAddonRef?: RefValue<CheckpointSerializer | null>;
   focusReportModeRef: RefValue<boolean>;
   hiddenWriteBufferRef: RefValue<TerminalHiddenWriteBuffer | null>;
   layoutSchedulerRef: RefValue<TerminalLayoutScheduler | null>;
@@ -86,6 +93,8 @@ export interface BindTerminalSessionCallbacksOptions {
   isRenderVisible: () => boolean;
   keepCliOutputInNormalBuffer: boolean;
   renderTerminalData: (data: string) => string;
+  /** photo 管道渲染：只剥 SGR 背景色，不做 alt-screen 剥离（见 stripSgrBackgroundColors）。 */
+  renderCheckpointData: (data: string) => string;
   writeTerminalData: (data: string, onWritten?: () => void) => Promise<void>;
   syncTrackedBufferType: (reason: string) => void;
   /** 换绑前注销旧订阅（重连等场景），避免旧回调残留。 */
@@ -97,9 +106,9 @@ export interface BindTerminalSessionCallbacksOptions {
    * 对外暴露重同步入口：隐藏积压溢出的可见性回归走同一条 snapshot 重放路
    * （语义与 daemon desync 完全一致——积压带缺口，flush 必花屏）。解绑时置空。
    */
-  overflowResyncRef: RefValue<(() => void) | null>;
+  overflowResyncRef: RefValue<TerminalResyncHandler | null>;
   /** 闸门收尾放行：flush 闸门期积压。 */
-  flushHiddenWrites: (reason: string) => void;
+  flushHiddenWrites: (reason: string) => Promise<HiddenWriteFlushOutcome>;
   /** resync 期间挂起的 exit，收尾时补执行（经 onSessionExit）。 */
   pendingExitRef: RefValue<PendingSessionExit | null>;
   debugLog: BindingLogger;
@@ -117,7 +126,7 @@ const RESYNC_FAILED_NOTICE =
 interface CreateHiddenWriteFlusherOptions {
   hiddenWriteBufferRef: RefValue<TerminalHiddenWriteBuffer | null>;
   resyncActiveRef: RefValue<boolean>;
-  overflowResyncRef: RefValue<(() => void) | null>;
+  overflowResyncRef: RefValue<TerminalResyncHandler | null>;
   writeTerminalData: (data: string, onWritten?: () => void) => Promise<void>;
   syncTrackedBufferType: (reason: string) => void;
   debugLog: BindingLogger;
@@ -131,28 +140,66 @@ export function createHiddenWriteFlusher({
   writeTerminalData,
   syncTrackedBufferType,
   debugLog,
-}: CreateHiddenWriteFlusherOptions): (reason: string) => void {
-  return (reason) => {
-    // 重同步在途时推迟，收尾（onResyncSettled）统一放行。
-    if (resyncActiveRef.current) return;
+}: CreateHiddenWriteFlusherOptions): (reason: string) => Promise<HiddenWriteFlushOutcome> {
+  let writeInFlight: Promise<void> | null = null;
+
+  return async (reason) => {
+    // 重同步在途时共享它的完成屏障；最终 flush/refit 由 onResyncSettled 负责。
+    if (resyncActiveRef.current) {
+      await overflowResyncRef.current?.();
+      return "resync";
+    }
     // 积压溢出（带缺口）：flush 必花屏，改走 snapshot 重放自动恢复画面。
     if (hiddenWriteBufferRef.current?.didOverflow() && overflowResyncRef.current) {
       debugLog("output.hidden.overflow-resync", { reason });
-      overflowResyncRef.current();
-      return;
+      await overflowResyncRef.current();
+      return "resync";
     }
     const pending = hiddenWriteBufferRef.current?.drain();
-    if (!pending) return;
+    if (!pending) {
+      await writeInFlight;
+      return "ready";
+    }
     debugLog("output.hidden.flush", { reason, length: pending.length });
-    void writeTerminalData(pending, () => {
-      syncTrackedBufferType("output.hidden.flush");
-    }).catch((error) => {
-      debugLog("output.hidden.flush.failed", {
-        reason,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    const previousWrite = writeInFlight;
+    const currentWrite = (async () => {
+      await previousWrite;
+      try {
+        await writeTerminalData(pending, () => {
+          syncTrackedBufferType("output.hidden.flush");
+        });
+      } catch (error) {
+        debugLog("output.hidden.flush.failed", {
+          reason,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
+    writeInFlight = currentWrite;
+    try {
+      await currentWrite;
+    } finally {
+      if (writeInFlight === currentWrite) writeInFlight = null;
+    }
+    return "ready";
   };
+}
+
+interface RestoreVisibleTerminalViewOptions {
+  flushHiddenWrites: (reason: string) => Promise<HiddenWriteFlushOutcome>;
+  isRenderVisible: () => boolean;
+  scheduleRefit: () => void;
+}
+
+/** Keep a visible-edge refit from racing xterm while it consumes hidden output. */
+export async function restoreVisibleTerminalView({
+  flushHiddenWrites,
+  isRenderVisible,
+  scheduleRefit,
+}: RestoreVisibleTerminalViewOptions): Promise<void> {
+  const outcome = await flushHiddenWrites("view.visible-edge");
+  if (outcome === "resync" || !isRenderVisible()) return;
+  scheduleRefit();
 }
 
 /** 输出/退出/desync 三路订阅的标准接线（从 TerminalView 抽出，行数棘轮）。 */
@@ -160,6 +207,7 @@ export async function bindTerminalSessionCallbacks(
   sessionId: string,
   {
     terminalInstanceRef,
+    serializeAddonRef,
     focusReportModeRef,
     hiddenWriteBufferRef,
     layoutSchedulerRef,
@@ -169,6 +217,7 @@ export async function bindTerminalSessionCallbacks(
     isRenderVisible,
     keepCliOutputInNormalBuffer,
     renderTerminalData,
+    renderCheckpointData,
     writeTerminalData,
     syncTrackedBufferType,
     unbindSessionCallbacks,
@@ -206,14 +255,18 @@ export async function bindTerminalSessionCallbacks(
       sessionId,
       terminalRef: terminalInstanceRef,
       hiddenWriteBufferRef,
-      getReplaySnapshot: (id) => terminalService.getReplaySnapshot(id),
+      getRecoverySnapshot: (id) => getRecoverySnapshot(id),
+      // 双管道（裁决 B）：delta 过 renderTerminalData；photo 是成品 VT，
+      // 只过 renderCheckpointData（剥背景色，不剥 alt-screen）。
       writeData: (data) => writeTerminalData(renderTerminalData(data)),
+      writeCheckpointData: (data) => writeTerminalData(renderCheckpointData(data)),
       syncTrackedBufferType,
       setResyncActive: (active) => {
         resyncActiveRef.current = active;
       },
-      onResyncSettled: (resynced) => {
-        flushHiddenWrites("resync.settled");
+      onResyncSettled: async (resynced) => {
+        const flushOutcome = await flushHiddenWrites("resync.settled");
+        if (flushOutcome === "resync") return;
         // resync 期间挂起的 exit 在快照落地后补执行（此刻积压已 flush，
         // 退出横幅落在最终画面之上，不会再被 reset 抹掉）。
         const pendingExit = pendingExitRef.current;
@@ -233,7 +286,23 @@ export async function bindTerminalSessionCallbacks(
       },
       debugLog,
     });
-  desyncUnsubRef.current = await terminalService.registerDesync(sessionId, resyncHandler);
+  const desyncUnsub = await terminalService.registerDesync(sessionId, resyncHandler);
+  // daemon 补拍请求（M3b-2 触发点③）：与 desync 同为会话级订阅、同一绑定生命周期，
+  // 注销复用 desyncUnsubRef 承载（TerminalView 贴着行数棘轮，不再穿新 ref）。
+  const checkpointRequestUnsub = await registerCheckpointRequest(sessionId, () => {
+    void captureAndUploadCheckpoint(
+      sessionId,
+      terminalInstanceRef.current,
+      serializeAddonRef?.current ?? null,
+      { reason: "daemon-request" },
+    );
+  });
+  desyncUnsubRef.current = () => {
+    // 可选调用：测试替身的 registerDesync/registerCheckpointRequest 可能不返回
+    // unsubscribe（真实实现恒返回函数）。
+    desyncUnsub?.();
+    checkpointRequestUnsub?.();
+  };
   overflowResyncRef.current = resyncHandler;
   debugLog("session.bind-callbacks.end", { bindSessionId: sessionId });
 }

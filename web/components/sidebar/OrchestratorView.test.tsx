@@ -2,11 +2,10 @@ import "@/i18n";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import OrchestratorView from "./OrchestratorView";
-import { useActivityBarStore, useOrchestratorStore } from "@/stores";
+import { useOrchestratorStore } from "@/stores";
 import type { TaskBinding } from "@/types";
 
 vi.mock("./OrchestratorFilterBar", () => ({ default: () => <div>filter-bar-stub</div> }));
-vi.mock("./OrchestratorInput", () => ({ default: () => <div>input-stub</div> }));
 vi.mock("./OrchestratorTaskTree", () => ({ default: () => <div>task-tree-stub</div> }));
 vi.mock("./OrchestratorTaskCard", () => ({
   default: ({ binding }: { binding: TaskBinding }) => <div data-testid="card">{binding.title}</div>,
@@ -109,16 +108,9 @@ describe("OrchestratorView", () => {
     expect(loadBindings).toHaveBeenCalledTimes(2);
   });
 
-  it("opens the orchestration overlay from the maximize button", () => {
-    const spy = vi.spyOn(useActivityBarStore.getState(), "openOrchestrationOverlay");
-    render(<OrchestratorView onOpenTerminal={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Open overlay" }));
-    expect(spy).toHaveBeenCalled();
-  });
-
-  it("renders the filter bar and input children", () => {
+  it("renders the filter bar without a dispatch composer", () => {
     render(<OrchestratorView onOpenTerminal={vi.fn()} />);
     expect(screen.getByText("filter-bar-stub")).toBeVisible();
-    expect(screen.getByText("input-stub")).toBeVisible();
+    expect(screen.queryByPlaceholderText(/Enter task|输入任务/i)).not.toBeInTheDocument();
   });
 });

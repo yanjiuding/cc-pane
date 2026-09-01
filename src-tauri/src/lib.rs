@@ -21,6 +21,8 @@ use ccchan_commands::{
 };
 use ccchan_service::{CCChanService, CcChanSessionNotifier};
 use commands::{
+    abort_pi_rpc_session,
+    ack_terminal_output,
     // Journal 命令
     add_journal_session,
     add_launch_history,
@@ -28,6 +30,7 @@ use commands::{
     add_provider,
     add_ssh_machine,
     add_ssh_project,
+    add_terminal_task_queue_item,
     add_todo_subtask,
     add_workspace_project,
     add_worktree,
@@ -42,6 +45,7 @@ use commands::{
     browser_reload,
     browser_set_bounds,
     browser_set_visible,
+    cancel_media_run,
     cancel_terminal_launch,
     check_codex_rollout_exists,
     check_environment,
@@ -56,12 +60,17 @@ use commands::{
     clear_layout_snapshot,
     clear_session_output,
     clear_terminal_sessions,
+    clear_terminal_task_queue,
     close_layout_switcher_window,
     close_window,
     compress_history,
     copy_skill,
     create_auto_label,
     create_launch_profile,
+    create_media_asset,
+    create_media_edge,
+    create_media_node,
+    create_media_run,
     create_popup_terminal_window,
     create_quick_command,
     // Spec 命令
@@ -77,6 +86,8 @@ use commands::{
     delete_label,
     delete_launch_history,
     delete_launch_profile,
+    delete_media_edge,
+    delete_media_node,
     delete_memory,
     delete_plan,
     delete_quick_command,
@@ -84,6 +95,7 @@ use commands::{
     delete_spec,
     delete_task_binding,
     delete_task_binding_cascade,
+    delete_terminal_task_queue_item,
     delete_todo,
     delete_todo_subtask,
     delete_workspace,
@@ -103,6 +115,7 @@ use commands::{
     extract_last_prompt,
     find_task_binding_by_session,
     format_memory_for_injection,
+    free_comfy_memory,
     fs_copy_entry,
     fs_create_directory,
     fs_create_file,
@@ -120,10 +133,16 @@ use commands::{
     get_app_cwd,
     get_available_shells,
     get_bridge_stats,
+    get_comfy_object_info,
+    get_comfy_runtime_status,
+    get_comfy_system_stats,
     // Local History - 分支感知 + Worktree
     get_current_branch,
     get_data_dir_info,
     get_default_provider,
+    get_display_server,
+    // DeepSeek Harness（dsh）命令
+    get_dsh_instance,
     get_file_branches,
     get_git_branch,
     get_git_changed_files,
@@ -135,6 +154,8 @@ use commands::{
     get_git_status,
     get_history_config,
     get_history_watch_stats,
+    // IM 外推命令
+    get_im_bridge_status,
     get_journal_index,
     get_launch_profile,
     get_layout_switcher_snapshot,
@@ -142,12 +163,21 @@ use commands::{
     // 日志命令
     get_log_dir,
     get_mcp_server,
+    get_media_asset,
+    get_media_edge,
+    get_media_node,
+    get_media_provider_capabilities,
+    get_media_queue_snapshot,
+    get_media_run,
+    get_media_scheduler_snapshot,
     get_memory,
     get_memory_stats,
     // Orchestrator 命令
     get_orchestrator_port,
     get_orchestrator_status,
     get_orchestrator_token,
+    get_pi_rpc_session,
+    get_pi_rpc_state,
     get_plan_collaboration,
     get_plan_content,
     get_popup_tab_data,
@@ -172,7 +202,9 @@ use commands::{
     get_terminal_daemon_client_info,
     get_terminal_output,
     get_terminal_recent_output,
+    get_terminal_recovery_snapshot,
     get_terminal_replay_snapshot,
+    get_terminal_task_queue,
     get_todo,
     get_todo_stats,
     get_version_content,
@@ -220,6 +252,7 @@ use commands::{
     list_deleted_files,
     // Local History - 目录级历史 + 最近更改
     list_directory_changes,
+    list_dsh_instances,
     list_external_skills,
     list_file_versions,
     list_file_versions_by_branch,
@@ -229,20 +262,27 @@ use commands::{
     list_launch_profiles,
     // MCP 配置命令
     list_mcp_servers,
+    list_media_assets,
+    list_media_edges,
+    list_media_nodes,
+    list_media_runs,
     list_memories,
     list_opencode_sessions,
+    list_pi_rpc_sessions,
     // Plan 命令
     list_plans,
     list_project_quick_commands,
     list_projects,
     list_providers,
     list_quick_commands,
+    list_recoverable_media_runs,
     list_session_index,
     list_skill_market_entries,
     list_skills,
     list_specs,
     // SSH Machine 命令
     list_ssh_machines,
+    list_todo_activities,
     list_user_skills,
     list_wallpapers,
     list_workspace_snapshots,
@@ -265,6 +305,8 @@ use commands::{
     preview_launch_profile_resolution,
     preview_project_migration,
     preview_workspace_migration,
+    prompt_pi_rpc_session,
+    prune_stale_session_outputs,
     prune_terminal_sessions,
     // Local History - 标签
     put_label,
@@ -297,15 +339,22 @@ use commands::{
     reorder_todo_subtasks,
     reorder_todos,
     reorder_workspaces,
+    replay_media_run,
     resize_terminal,
+    resolve_media_asset,
+    resolve_terminal_path_link,
     resolve_wallpaper_asset,
     respond_orchestrator_query,
+    restart_comfy_runtime,
     restart_shared_mcp_server,
     restart_web_access,
     restore_file_version,
     restore_to_label,
+    retry_media_run,
+    retry_terminal_task_queue_item,
     rollback_project_migration,
     rollback_workspace_migration,
+    run_terminal_path_link_action,
     // Runner Registry 命令
     runner_delete_profile,
     runner_get_profile,
@@ -343,11 +392,35 @@ use commands::{
     set_decorations,
     set_default_launch_profile,
     set_default_provider,
+    set_hidden_terminal_sessions,
+    set_media_run_priority,
     set_project_cli_hook_enabled,
     set_web_access_password,
+    set_workspace_archived,
+    set_workspace_project_archived,
+    ssh_fs_configure_password,
+    ssh_fs_create_directory,
+    ssh_fs_create_file,
+    ssh_fs_delete_entry,
+    ssh_fs_download_file,
+    ssh_fs_list_directory,
+    ssh_fs_read_file,
+    ssh_fs_read_image,
+    ssh_fs_rename_entry,
+    ssh_fs_set_permissions,
+    ssh_fs_upload_file,
+    ssh_fs_write_file,
+    stage_media_input,
+    stage_terminal_task_queue_clipboard_image,
+    start_comfy_runtime,
+    start_dsh_instance,
     start_launch_history_backfill,
+    start_pi_rpc_session,
     start_shared_mcp_server,
     start_web_access,
+    stop_comfy_runtime,
+    stop_dsh_instance,
+    stop_pi_rpc_session,
     stop_project_history,
     stop_shared_mcp_server,
     stop_terminal_daemon,
@@ -357,18 +430,21 @@ use commands::{
     sync_spec_tasks,
     take_pending_import,
     test_cli_launcher,
+    test_im_channel,
     test_proxy,
     toggle_always_on_top,
     toggle_todo_my_day,
     toggle_todo_subtask,
     touch_launch_by_session,
     transcribe_voice_input,
+    transition_media_run,
     trigger_notification,
     update_history_config,
     update_launch_last_prompt,
     update_launch_profile,
     update_launch_resume_source,
     update_launch_session_id,
+    update_media_node,
     update_memory,
     update_project_alias,
     update_project_name,
@@ -380,6 +456,7 @@ use commands::{
     update_ssh_machine,
     update_task_binding,
     update_task_binding_patch,
+    update_terminal_task_queue,
     update_todo,
     update_todo_subtask,
     update_workspace,
@@ -387,27 +464,32 @@ use commands::{
     update_workspace_path,
     update_workspace_project_alias,
     update_workspace_provider,
+    upload_terminal_checkpoint,
     upsert_mcp_server,
     upsert_shared_mcp_server,
     write_terminal,
 };
 use repository::{
-    Database, HistoryRepository, PlanRepository, ProjectRepository, SessionIndexRepository,
-    SpecRepository, TaskBindingRepository, TodoRepository, UsageStatsRepository,
+    Database, HistoryRepository, MediaRepository, PlanRepository, ProjectRepository,
+    SessionIndexRepository, SpecRepository, TaskBindingRepository, TaskQueueRepository,
+    TodoRepository, UsageStatsRepository,
 };
 use services::BrowserTabManager;
 use services::{
+    registry_from_providers, ComfyMediaAdapter, ComfyRuntimeService, DshService,
     ExternalSkillRegistry, FileSystemService, HistoryService, HistoryWatchManager, JournalService,
     LaunchHistoryService, LaunchProfileService, LayoutSnapshotService, McpConfigService,
-    MemoryService, NotificationService, OrchestratorService, PlanArchiveService, PlanService,
-    ProcessMonitorService, ProjectCliHooksService, ProjectContextService, ProjectService,
-    ProviderService, QuickCommandService, ScreenshotService, SessionIndexService,
-    SessionRestoreService, SettingsService, SharedMcpService, SkillMarketService, SkillService,
-    SpecService, SshCredentialService, SshMachineService, StartLocks, SystemStatsService,
-    TaskBindingService, TerminalBackendKind, TerminalBackendState, TerminalDaemonControlLink,
-    TerminalDaemonEventBridge, TerminalDaemonLifecycle, TerminalService, TodoService,
-    UninstallCleanupService, UsageStatsService, WebAccessLifecycle, WorkspaceService,
-    WorktreeService,
+    MediaJobWorker, MediaService, MemoryService, NotificationService, OrchestratorService,
+    PiRpcEventBridge, PiRpcService, PlanArchiveService, PlanService, ProcessMonitorService,
+    ProjectCliHooksService, ProjectContextService, ProjectService, ProviderService,
+    QuickCommandService, ScreenshotService, SessionIndexService, SessionRestoreService,
+    SettingsService, SharedMcpService, SkillMarketService, SkillService, SpecService,
+    SshCredentialService, SshFileService, SshMachineService, StartLocks, SystemStatsService,
+    TaskBindingService, TaskQueueService, TaskQueueWorker, TerminalBackendKind,
+    TerminalBackendState, TerminalDaemonControlLink, TerminalDaemonEventBridge,
+    TerminalDaemonLifecycle, TerminalService, TodoService, UninstallCleanupService,
+    UsageStatsService, WebAccessLifecycle, WorkspaceService, WorktreeService,
+    COMFY_LOCAL_PROVIDER_ID,
 };
 use std::sync::Arc;
 use utils::AppPaths;
@@ -420,6 +502,58 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, WindowEvent,
 };
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalLifecycleEventPayload {
+    session_id: String,
+    #[serde(default)]
+    exit_code: Option<i32>,
+}
+
+/// Keep TaskBinding terminal outcomes durable even while the frontend is not
+/// listening. `session-killed` intentionally uses -1 because that event has
+/// no process exit code; a later terminal-exit event can replace it.
+fn record_task_binding_terminal_exit(
+    service: Arc<TaskBindingService>,
+    payload: &str,
+    event_name: &'static str,
+) {
+    let payload = match serde_json::from_str::<TerminalLifecycleEventPayload>(payload) {
+        Ok(payload) if !payload.session_id.trim().is_empty() => payload,
+        Ok(_) => {
+            warn!(event_name, "terminal lifecycle event missing sessionId");
+            return;
+        }
+        Err(error) => {
+            warn!(event_name, error = %error, "invalid terminal lifecycle event payload");
+            return;
+        }
+    };
+    let session_id = payload.session_id;
+    let exit_code = payload.exit_code.unwrap_or(-1);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        match service.record_terminal_exit(&session_id, exit_code) {
+            Ok(Some(binding)) => debug!(
+                event_name,
+                session_id,
+                binding_id = %binding.id,
+                status = %binding.status,
+                exit_code,
+                "persisted TaskBinding terminal outcome"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                event_name,
+                session_id,
+                exit_code,
+                error = %error,
+                "failed to persist TaskBinding terminal outcome"
+            ),
+        }
+    });
+}
 
 #[cfg(target_os = "macos")]
 const APP_MENU_PASTE_ID: &str = "cc-panes-menu-paste";
@@ -608,6 +742,7 @@ fn force_webview_focus(window: &tauri::WebviewWindow) {
 
     // 层 2: 原生 ObjC（异步，通过事件循环）
     let _ = window.with_webview(|webview| unsafe {
+        use objc2::runtime::NSObjectProtocol;
         use objc2::MainThreadMarker;
         use objc2_app_kit::{NSApplication, NSWindow};
         use objc2_web_kit::WKWebView;
@@ -615,12 +750,24 @@ fn force_webview_focus(window: &tauri::WebviewWindow) {
         let wk_webview: &WKWebView = &*webview.inner().cast();
         let ns_window: &NSWindow = &*webview.ns_window().cast();
 
-        // with_webview 回调在主线程执行，可安全获取 MainThreadMarker
-        let mtm = MainThreadMarker::new().expect("with_webview callback must run on main thread");
+        // with_webview 回调应在主线程执行；万一不是，跳过原生焦点修复
+        // 而不是 panic（层 1 的 JS eval 仍然生效）
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("[macos-focus] with_webview callback not on main thread; skip native focus");
+            return;
+        };
 
-        // 确保 app 激活 + 窗口为 key window
+        // 确保 app 激活 + 窗口为 key window。
+        // `-[NSApplication activate]`（无参）是 macOS 14+ 才有的 API，而
+        // minimumSystemVersion 声明 10.15；objc2 是运行时消息派发、没有编译期
+        // 可用性门禁，老系统直接 unrecognized selector 崩进程——必须运行时探测。
         let app = NSApplication::sharedApplication(mtm);
-        app.activate();
+        if app.respondsToSelector(objc2::sel!(activate)) {
+            app.activate();
+        } else {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
         ns_window.makeKeyAndOrderFront(None);
 
         // 设置 firstResponder
@@ -921,7 +1068,7 @@ fn recover_path_entry_from_noisy_segment(segment: &str) -> Option<&str> {
 /// Login shells can print status text to stdout (for example "Restored session: ...")
 /// before `echo $PATH`; keep only existing absolute directories and de-duplicate them.
 #[cfg(not(target_os = "windows"))]
-fn sanitize_path_output(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_path_output(raw: &str) -> Option<String> {
     let stripped = strip_ansi_escapes(raw);
     let mut dirs: Vec<String> = Vec::new();
 
@@ -942,7 +1089,7 @@ fn sanitize_path_output(raw: &str) -> Option<String> {
 
 /// 获取 PATH 缓存文件路径
 #[cfg(not(target_os = "windows"))]
-fn get_path_cache_file() -> String {
+pub(crate) fn get_path_cache_file() -> String {
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     home.join(crate::utils::APP_DIR_NAME)
         .join("cached_path")
@@ -1018,26 +1165,16 @@ fn build_fallback_path() -> String {
         append_sanitized_path_entry(&mut dirs, d);
     }
 
-    // nvm：找最新的 node 版本目录
+    // nvm：找最新的 node 版本目录（semver 感知，字典序会把 v9 挑赢 v20）
     let nvm_dir = std::env::var("NVM_DIR").unwrap_or_else(|_| format!("{home_str}/.nvm"));
     let nvm_versions = std::path::Path::new(&nvm_dir).join("versions/node");
-    if nvm_versions.is_dir() {
-        if let Ok(mut entries) = std::fs::read_dir(&nvm_versions) {
-            let mut latest: Option<std::path::PathBuf> = None;
-            while let Some(Ok(e)) = entries.next() {
-                let p = e.path();
-                if p.is_dir() {
-                    // 取字典序最大的版本（v20 > v18 等）
-                    if latest.as_ref().is_none_or(|l| p > *l) {
-                        latest = Some(p);
-                    }
-                }
-            }
-            if let Some(node_dir) = latest {
-                let bin = node_dir.join("bin");
-                append_sanitized_path_entry(&mut dirs, &bin.to_string_lossy());
-            }
-        }
+    if let Some(bin) = cc_cli_adapters::nvm_node_bin_dirs(&nvm_versions).first() {
+        append_sanitized_path_entry(&mut dirs, &bin.to_string_lossy());
+    }
+
+    // shell 配置才进 PATH 的包管理器目录（bun/pnpm/volta/asdf/fnm）
+    for d in cc_cli_adapters::extra_unix_tool_dirs(&home) {
+        append_sanitized_path_entry(&mut dirs, &d.to_string_lossy());
     }
 
     // 系统级目录
@@ -1069,7 +1206,9 @@ fn build_fallback_path() -> String {
 /// 后台刷新 PATH 缓存 + 更新当前进程 PATH
 #[cfg(not(target_os = "windows"))]
 fn refresh_path_cache(cache_file: &str) {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    // $SHELL 缺失时按平台回落（macOS → /bin/zsh，回落 /bin/sh 的话
+    // `-ilc` 不读 zsh 配置，抓出来的 PATH 还是残缺的）
+    let shell = cc_cli_adapters::resolve_login_shell();
     if let Some(path) = resolve_path_from_shell(&shell) {
         let _ = write_path_cache(cache_file, &path);
         unsafe {
@@ -1411,6 +1550,12 @@ pub fn run() {
     };
     boot_mark!("database initialized");
     let project_repo = Arc::new(ProjectRepository::new(db.clone()));
+    let media_repository = Arc::new(MediaRepository::new(db.clone()));
+    let media_service = Arc::new(MediaService::with_media_root(
+        media_repository,
+        app_paths.media_dir(),
+    ));
+    let comfy_runtime_service = Arc::new(ComfyRuntimeService::new());
     match project_repo.migrate_project_identities() {
         Ok(report) if report.projects_updated > 0 || report.duplicates_removed > 0 => info!(
             updated = report.projects_updated,
@@ -1427,19 +1572,40 @@ pub fn run() {
     let todo_repo = Arc::new(TodoRepository::new(db.clone()));
     let spec_repo = Arc::new(SpecRepository::new(db.clone()));
     let task_binding_repo = Arc::new(TaskBindingRepository::new(db.clone()));
+    let task_queue_repo = Arc::new(TaskQueueRepository::new(db.clone()));
     let plan_repo = Arc::new(PlanRepository::new(db.clone()));
     let usage_stats_repo = Arc::new(UsageStatsRepository::new(db.clone()));
     let session_index_repo = Arc::new(SessionIndexRepository::new(db.clone()));
     let ai_panel_repo = Arc::new(cc_panes_core::repository::AiPanelRepository::new(
         db.clone(),
     ));
+    let mcp_tool_call_stats_repo = Arc::new(
+        cc_panes_core::repository::McpToolCallStatsRepository::new(db.clone()),
+    );
     let launch_history_service = Arc::new(LaunchHistoryService::new(history_repo));
+    let provider_service = Arc::new(ProviderService::new(app_paths.providers_path()));
     let todo_service = Arc::new(TodoService::new(todo_repo));
     let task_binding_service = Arc::new(TaskBindingService::new(task_binding_repo));
+    let pi_rpc_service = Arc::new(PiRpcService::new());
+    let task_queue_service = Arc::new(TaskQueueService::new(
+        task_queue_repo,
+        app_paths.task_queue_images_dir(),
+        ScreenshotService::screenshots_dir(),
+    ));
+    if let Err(error) = task_queue_service.set_global_enabled(
+        settings_service.get_settings().terminal.task_queue_enabled,
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        warn!(error = %error, "failed to initialize task queue runtime setting");
+    }
+    if let Err(error) = task_queue_service.prune_unreferenced_images() {
+        warn!(error = %error, "failed to prune unreferenced task queue images");
+    }
     let plan_archive_service = Arc::new(PlanArchiveService::new(plan_repo));
-    let usage_stats_service = Arc::new(UsageStatsService::new_with_settings(
+    let usage_stats_service = Arc::new(UsageStatsService::new_with_provider_and_settings(
         usage_stats_repo,
         launch_history_service.clone(),
+        provider_service.clone(),
         settings_service.clone(),
     ));
     let spec_service = Arc::new(SpecService::new(spec_repo, todo_service.clone()));
@@ -1472,32 +1638,28 @@ pub fn run() {
         Ok(None) => {}
         Err(e) => warn!("[workspace] ensure default workspace failed: {}", e),
     }
+    // Media nodes and assets resolve their project root through the same
+    // workspace registry used by the terminal. IDs remain stable across
+    // workspace renames; the client-provided path is never trusted.
+    media_service.set_workspace_service(workspace_service.clone());
     let session_index_service = Arc::new(SessionIndexService::new_with_settings(
         session_index_repo,
         launch_history_service.clone(),
         workspace_service.clone(),
         settings_service.clone(),
     ));
-    let provider_service = Arc::new(ProviderService::new(app_paths.providers_path()));
-    let cli_registry = {
-        let mut reg = cc_cli_adapters::CliToolRegistry::new();
-        reg.register(Arc::new(cc_cli_adapters::ClaudeAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::CodexAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::GeminiAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::KimiAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::GlmAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::OpenCodeAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::CursorAdapter::new()));
-        reg.register(Arc::new(cc_cli_adapters::GrokAdapter::new()));
-        Arc::new(reg)
-    };
+    // Keep the desktop surface aligned with the shared adapter registry. This
+    // also drives the CLI installation status rendered by the settings UI.
+    let cli_registry = Arc::new(cc_cli_adapters::CliToolRegistry::with_builtin_adapters());
     let external_skill_registry = Arc::new(ExternalSkillRegistry::new(cli_registry.clone()));
     let launch_profile_service = Arc::new(LaunchProfileService::new_with_external_skill_registry(
         app_paths.launch_profiles_path(),
         external_skill_registry.clone(),
     ));
     let quick_command_service = Arc::new(QuickCommandService::new(app_paths.quick_commands_path()));
-    let notification_service = Arc::new(NotificationService::new());
+    // 「本轮已富通知」标记注册表：trigger_notification 打标，状态机 turn_end 兜底查标去重
+    let turn_notify_registry = Arc::new(services::TurnNotifyRegistry::new());
+    let notification_service = Arc::new(NotificationService::new(turn_notify_registry.clone()));
     let ccchan_service = Arc::new(CCChanService::new(
         settings_service.clone(),
         app_paths.clone(),
@@ -1537,9 +1699,14 @@ pub fn run() {
         }),
     );
 
-    let ssh_machine_service = Arc::new(SshMachineService::new(
+    let ssh_machine_service = Arc::new(SshMachineService::with_connection_service(
         app_paths.data_dir().join("ssh-machines.json"),
         ssh_credential_service.clone(),
+        terminal_service.ssh_connection_service(),
+    ));
+    let ssh_file_service = Arc::new(SshFileService::new(
+        ssh_machine_service.clone(),
+        terminal_service.ssh_connection_service(),
     ));
 
     let process_monitor_service = Arc::new(ProcessMonitorService::new());
@@ -1552,6 +1719,7 @@ pub fn run() {
     ));
 
     let shared_mcp_service = Arc::new(SharedMcpService::new(&app_paths));
+    let dsh_service = Arc::new(DshService::new(&app_paths));
 
     let session_restore_service =
         Arc::new(SessionRestoreService::new(db.clone(), app_paths.clone()));
@@ -1576,6 +1744,7 @@ pub fn run() {
     let usage_stats_cleanup = usage_stats_service.clone();
     let web_access_cleanup = web_access_lifecycle.clone();
     let orchestrator_cleanup = orchestrator_service.clone();
+    let pi_rpc_cleanup = pi_rpc_service.clone();
 
     boot_mark!("building tauri app...");
     with_macos_app_menu(tauri::Builder::default())
@@ -1632,7 +1801,10 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(app_paths)
         .manage(project_service)
+        .manage(media_service)
+        .manage(comfy_runtime_service)
         .manage(terminal_service)
+        .manage(pi_rpc_service)
         .manage(terminal_backend_state)
         .manage(launch_history_service)
         .manage(usage_stats_service)
@@ -1650,10 +1822,13 @@ pub fn run() {
         .manage(launch_profile_service)
         .manage(quick_command_service)
         .manage(notification_service)
+        .manage(turn_notify_registry)
         .manage(ccchan_service)
         .manage(todo_service)
         .manage(task_binding_service)
+        .manage(task_queue_service)
         .manage(ai_panel_repo)
+        .manage(mcp_tool_call_stats_repo)
         .manage(spec_service)
         .manage(mcp_config_service)
         .manage(skill_service)
@@ -1664,12 +1839,14 @@ pub fn run() {
         .manage(filesystem_service)
         .manage(memory_service)
         .manage(ssh_machine_service)
+        .manage(ssh_file_service)
         .manage(process_monitor_service)
         .manage(system_stats_service)
         .manage(runner_service)
         .manage(start_locks)
         .manage(web_access_lifecycle.clone())
         .manage(shared_mcp_service.clone())
+        .manage(dsh_service.clone())
         .manage(session_restore_service)
         .manage(layout_snapshot_service)
         .manage(popup_data_store)
@@ -1762,7 +1939,10 @@ pub fn run() {
                             t_extract.elapsed().as_millis()
                         );
 
-                        // ---- 注入默认 Skill 到各 CLI 工具的全局命令目录 ----
+                        // ---- 物化内置 Skill 到 CC-Panes 自己的目录 ----
+                        // 只写 <data_dir>/skills/builtin，各 CLI 在启动时按会话挂载
+                        // （Claude `--plugin-dir` / Codex `-c skills.config=`），
+                        // 用户的 ~/.claude 与 ~/.codex 零写入。
                         let t_skill = std::time::Instant::now();
                         let registry = app.state::<Arc<cc_cli_adapters::CliToolRegistry>>();
                         let svc = cc_panes_core::services::DefaultSkillService::new(
@@ -1771,11 +1951,43 @@ pub fn run() {
                                 .join("claude-bundle")
                                 .join("default-skills"),
                         );
-                        svc.inject_all(registry.inner(), env!("CARGO_PKG_VERSION"));
-                        info!(
-                            "[boot] skill injection took {}ms",
-                            t_skill.elapsed().as_millis()
-                        );
+                        match svc.materialize_managed_bundle(
+                            &paths.builtin_skills_dir(),
+                            env!("CARGO_PKG_VERSION"),
+                        ) {
+                            Ok(written) => info!(
+                                "[boot] materialized {} bundled skills into {} ({}ms)",
+                                written.len(),
+                                paths.builtin_skills_dir().display(),
+                                t_skill.elapsed().as_millis()
+                            ),
+                            // 物化失败 = 本次启动的会话拿不到内置 skill。必须可见，
+                            // 不能静默——否则表现为「skill 悄悄全没了」且无任何线索。
+                            Err(error) => warn!(
+                                "[boot] failed to materialize bundled skills into {}: {}",
+                                paths.builtin_skills_dir().display(),
+                                error
+                            ),
+                        }
+
+                        // ---- 一次性回收旧版本写进用户 CLI Home 的残留 ----
+                        // 只删内容哈希能证明是我们历史发布物的文件；用户手改过的、
+                        // 自建的同前缀 skill 一律保留（见 default_skill_service 顶部说明）。
+                        let report_path = paths
+                            .skills_dir()
+                            .join(cc_panes_core::services::LEGACY_CLEANUP_REPORT_FILE_NAME);
+                        match svc.cleanup_legacy_injected_once(registry.inner(), &report_path) {
+                            Ok(Some(report)) => info!(
+                                "[boot] legacy skill cleanup: removed {}, preserved {}, failed {}",
+                                report.removed.len(),
+                                report.preserved.len(),
+                                report.failed.len()
+                            ),
+                            Ok(None) => {}
+                            Err(error) => {
+                                warn!("[boot] legacy skill cleanup failed: {}", error)
+                            }
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -1834,6 +2046,36 @@ pub fn run() {
                 .daemon_client()
             {
                 daemon_control_link.replace_client(client);
+            }
+
+            // ---- 出生凭证存量回填 ----
+            // 历史上 orchestrator 的 launch_task 路径从不写凭证，这些会话（实测绝大多数
+            // 是 wsl/codex worker）在重启后被 identity-mismatch 永久拦下。daemon 就绪后
+            // 做一次性回填：对「有观测行但无凭证行」的会话向 daemon 反查并补写。
+            // 幂等；死会话查不到凭证，跳过。失败只 warn，不阻塞启动。
+            {
+                let backend_state = app.state::<Arc<TerminalBackendState>>().inner().clone();
+                let restore_svc = app.state::<Arc<SessionRestoreService>>().inner().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    match cc_panes_core::services::backfill_missing_provenance(
+                        backend_state.backend().as_ref(),
+                        restore_svc.as_ref(),
+                    ) {
+                        Ok(report) if report.missing > 0 => {
+                            info!(
+                                missing = report.missing,
+                                backfilled = report.backfilled,
+                                skipped_dead = report.skipped_dead,
+                                failed = report.failed,
+                                "[boot] terminal session provenance backfill done"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(error = %error, "[boot] terminal session provenance backfill failed");
+                        }
+                    }
+                });
             }
 
             // ---- Web 端访问服务 lifecycle ----
@@ -1911,6 +2153,39 @@ pub fn run() {
                 term_svc.set_emitter(tauri_emitter.clone());
                 let tb_svc = app.state::<Arc<TaskBindingService>>();
                 tb_svc.set_emitter(tauri_emitter.clone());
+                app.manage(Arc::new(PiRpcEventBridge::new(
+                    app_handle.clone(),
+                    app.state::<Arc<PiRpcService>>().inner().clone(),
+                    tb_svc.inner().clone(),
+                )));
+                // TaskBinding 的终态不再依赖 WebView 的事件监听：窗口刷新、失焦或
+                // 自愈期间也能持久化已派发任务的退出结果。session-killed 覆盖本地
+                // kill 路径，terminal-exit 覆盖自然退出与 daemon 事件桥接路径。
+                {
+                    use tauri::Listener;
+                    let exit_service = tb_svc.inner().clone();
+                    app.listen(
+                        cc_panes_core::constants::events::TERMINAL_EXIT,
+                        move |event| {
+                            record_task_binding_terminal_exit(
+                                exit_service.clone(),
+                                event.payload(),
+                                cc_panes_core::constants::events::TERMINAL_EXIT,
+                            );
+                        },
+                    );
+                    let killed_service = tb_svc.inner().clone();
+                    app.listen(
+                        cc_panes_core::constants::events::SESSION_KILLED,
+                        move |event| {
+                            record_task_binding_terminal_exit(
+                                killed_service.clone(),
+                                event.payload(),
+                                cc_panes_core::constants::events::SESSION_KILLED,
+                            );
+                        },
+                    );
+                }
                 let notif_svc = app.state::<Arc<NotificationService>>();
                 let settings_svc = app.state::<Arc<SettingsService>>();
                 let launch_history_svc = app.state::<Arc<LaunchHistoryService>>();
@@ -2049,6 +2324,7 @@ pub fn run() {
                 let orch_svc = app.state::<Arc<OrchestratorService>>();
                 let term_svc = app.state::<Arc<TerminalService>>();
                 let terminal_backend_state = app.state::<Arc<TerminalBackendState>>();
+                let session_restore_svc = app.state::<Arc<SessionRestoreService>>();
                 let prov_svc = app.state::<Arc<ProviderService>>();
                 let launch_profile_svc = app.state::<Arc<LaunchProfileService>>();
                 let shared_mcp_svc = app.state::<Arc<SharedMcpService>>();
@@ -2069,13 +2345,19 @@ pub fn run() {
                 let settings_svc = app.state::<Arc<SettingsService>>();
                 let plan_archive_svc = app.state::<Arc<PlanArchiveService>>();
                 let runner_svc = app.state::<Arc<cc_panes_core::services::RunnerService>>();
+                let dsh_svc = app.state::<Arc<DshService>>();
                 let ai_panel_repo_state =
                     app.state::<Arc<cc_panes_core::repository::AiPanelRepository>>();
+                let mcp_tool_call_stats_repo_state =
+                    app.state::<Arc<cc_panes_core::repository::McpToolCallStatsRepository>>();
+                let turn_notify_registry_state = app.state::<Arc<services::TurnNotifyRegistry>>();
                 let start_locks = app.state::<Arc<StartLocks>>();
                 let paths = app.state::<Arc<AppPaths>>();
                 if let Err(e) = orch_svc.start(
                     term_svc.inner().clone(),
                     terminal_backend_state.inner().clone(),
+                    app.state::<Arc<MediaService>>().inner().clone(),
+                    session_restore_svc.inner().clone(),
                     prov_svc.inner().clone(),
                     launch_profile_svc.inner().clone(),
                     shared_mcp_svc.inner().clone(),
@@ -2086,6 +2368,7 @@ pub fn run() {
                     todo_svc.inner().clone(),
                     memory_svc.inner().clone(),
                     tb_svc.inner().clone(),
+                    app.state::<Arc<TaskQueueService>>().inner().clone(),
                     spec_svc.inner().clone(),
                     skill_svc.inner().clone(),
                     external_skill_registry.inner().clone(),
@@ -2096,7 +2379,10 @@ pub fn run() {
                     settings_svc.inner().clone(),
                     plan_archive_svc.inner().clone(),
                     runner_svc.inner().clone(),
+                    dsh_svc.inner().clone(),
                     ai_panel_repo_state.inner().clone(),
+                    mcp_tool_call_stats_repo_state.inner().clone(),
+                    turn_notify_registry_state.inner().clone(),
                     start_locks.inner().clone(),
                     app.handle().clone(),
                     paths.inner().clone(),
@@ -2109,6 +2395,32 @@ pub fn run() {
                 }
                 // 阶段 2.8：注入 SessionStateMachine 到 TerminalService（hook 主导时降级 PTY 推断）
                 term_svc.set_state_machine(orch_svc.session_state_machine());
+
+                let queue_worker = TaskQueueWorker::start(
+                    app.handle().clone(),
+                    app.state::<Arc<TaskQueueService>>().inner().clone(),
+                    terminal_backend_state.inner().clone(),
+                    orch_svc.session_state_machine(),
+                    lh_svc.inner().clone(),
+                    app.state::<Arc<cc_cli_adapters::CliToolRegistry>>()
+                        .inner()
+                        .clone(),
+                )?;
+                app.manage(queue_worker);
+
+                // IM 外推桥：订阅状态机 broadcast，把会话事件推送到钉钉/企微/飞书。
+                // 挂 app 进程侧（不进 daemon），不涉及 boundary_events 契约表。
+                let im_bridge = Arc::new(services::im_bridge::ImBridgeService::new(
+                    app.handle().clone(),
+                    settings_svc.inner().clone(),
+                    tb_svc.inner().clone(),
+                ));
+                app.manage(im_bridge.clone());
+                services::im_bridge::spawn_im_transition_consumer(
+                    im_bridge,
+                    turn_notify_registry_state.inner().clone(),
+                    orch_svc.session_state_machine().subscribe_transitions(),
+                );
             }
             info!(
                 "[boot] +{}ms: orchestrator started",
@@ -2119,8 +2431,10 @@ pub fn run() {
             {
                 let svc = app.state::<Arc<SharedMcpService>>().inner().clone();
                 let term_svc = app.state::<Arc<TerminalService>>().inner().clone();
+                svc.set_on_running_changed(TerminalDaemonControlLink::report_shared_mcp_urls);
                 svc.start_all();
                 svc.start_health_check();
+                TerminalDaemonControlLink::report_shared_mcp_urls(svc.get_running_servers_urls());
                 // 注入到 TerminalService
                 term_svc.set_shared_mcp_service(svc);
             }
@@ -2199,8 +2513,225 @@ pub fn run() {
                     svc.start_background_tasks();
                 });
             }
+
+            // ---- Media generation worker ----
+            // Media runs share the same durable SQLite state as the Canvas.
+            // Keep the worker in the Tauri runtime so queued jobs continue
+            // after the frontend is refreshed or temporarily hidden.
+            {
+                let media_service = app.state::<Arc<MediaService>>().inner().clone();
+                let provider_service = app.state::<Arc<ProviderService>>().inner().clone();
+                let comfy_runtime = app.state::<Arc<ComfyRuntimeService>>().inner().clone();
+                // Media generation is cloud-first. Keep the local ComfyUI
+                // runtime available for explicit API/command use, but do not
+                // spawn a Python/GPU process during normal app startup.
+                let comfy_status = comfy_runtime.status();
+                let (registry, skipped) = registry_from_providers(provider_service.list_providers());
+                for diagnostic in skipped {
+                    warn!(diagnostic, "[media] provider was not registered");
+                }
+                let initial_comfy_adapter = if comfy_status.running && comfy_status.ready {
+                    match comfy_runtime
+                        .adapter_profile()
+                        .and_then(ComfyMediaAdapter::new)
+                    {
+                        Ok(adapter) => {
+                            let adapter = Arc::new(adapter);
+                            if let Err(error) = registry.upsert(adapter.clone()) {
+                                warn!(error = %error, "[media] local ComfyUI provider was not registered");
+                                None
+                            } else {
+                                Some(adapter)
+                            }
+                        }
+                        Err(error) => {
+                            warn!(error = %error, "[media] local ComfyUI adapter setup failed");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let runtime_registry = registry.clone();
+                let media_event_service = media_service.clone();
+                let worker = Arc::new(
+                    MediaJobWorker::new(
+                        media_service,
+                        registry.clone(),
+                        format!("desktop-{}", std::process::id()),
+                    )
+                        .with_provider_service(provider_service.clone()),
+                );
+                if let Some(adapter) = initial_comfy_adapter.as_ref() {
+                    worker.track_comfy_adapter(COMFY_LOCAL_PROVIDER_ID, adapter.clone());
+                }
+                app.manage(worker.clone());
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut poll_ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                    let mut event_ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+                    let mut registered_comfy_port = if comfy_status.running && comfy_status.ready {
+                        comfy_status.port
+                    } else {
+                        0
+                    };
+                    let mut comfy_streams = std::collections::HashMap::new();
+                    let mut next_event_connect = std::collections::HashMap::new();
+                    loop {
+                        tokio::select! {
+                            _ = event_ticker.tick() => {
+                                for (provider_id, adapter) in worker.comfy_adapters() {
+                                    let now = tokio::time::Instant::now();
+                                    let can_connect = next_event_connect
+                                        .get(&provider_id)
+                                        .is_none_or(|deadline| *deadline <= now);
+                                    if !comfy_streams.contains_key(&provider_id) && can_connect {
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_millis(500),
+                                            adapter.connect_events(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(stream)) => {
+                                                comfy_streams.insert(provider_id.clone(), stream);
+                                                next_event_connect.remove(&provider_id);
+                                            }
+                                            Ok(Err(error)) => {
+                                                warn!(provider_id, error = %error, "[media] ComfyUI websocket unavailable; history polling remains active");
+                                                next_event_connect.insert(
+                                                    provider_id.clone(),
+                                                    now + std::time::Duration::from_secs(2),
+                                                );
+                                            }
+                                            Err(_) => {
+                                                next_event_connect.insert(
+                                                    provider_id.clone(),
+                                                    now + std::time::Duration::from_secs(2),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let Some(stream) = comfy_streams.get_mut(&provider_id) else {
+                                        continue;
+                                    };
+                                    let result = tokio::time::timeout(
+                                        std::time::Duration::from_millis(20),
+                                        stream.next_event(),
+                                    )
+                                    .await;
+                                    match result {
+                                        Ok(Ok(Some(event))) => {
+                                            match worker.apply_comfy_event(&provider_id, &event) {
+                                                Ok(Some(run)) => {
+                                                    let workspace_id = media_event_service
+                                                        .get_node(&run.node_id)
+                                                        .ok()
+                                                        .flatten()
+                                                        .map(|node| node.workspace_id);
+                                                    let _ = app_handle.emit(
+                                                        "media-job-changed",
+                                                        serde_json::json!({
+                                                            "type": "media-job-changed",
+                                                            "workspaceId": workspace_id,
+                                                            "runId": run.id,
+                                                            "nodeId": run.node_id,
+                                                            "status": run.status,
+                                                            "progress": run.progress,
+                                                            "assetIds": run.output_asset_ids,
+                                                            "errorCode": run.error_code,
+                                                            "errorMessage": run.error_message,
+                                                        }),
+                                                    );
+                                                }
+                                                Ok(None) => {}
+                                                Err(error) => warn!(provider_id, error = %error, "[media] failed to apply ComfyUI event"),
+                                            }
+                                        }
+                                        Ok(Ok(None)) | Ok(Err(_)) => {
+                                            comfy_streams.remove(&provider_id);
+                                            next_event_connect.insert(
+                                                provider_id.clone(),
+                                                now + std::time::Duration::from_secs(1),
+                                            );
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            _ = poll_ticker.tick() => {
+                                // The runtime can be started or restarted from the
+                                // media UI. Refresh the adapter so queued work never
+                                // targets a stale ephemeral port.
+                                let runtime_status = comfy_runtime.status();
+                                if runtime_status.running
+                                    && runtime_status.ready
+                                    && (runtime_status.port != registered_comfy_port
+                                        || runtime_registry.get(COMFY_LOCAL_PROVIDER_ID).is_none())
+                                {
+                                    match comfy_runtime
+                                        .adapter_profile()
+                                        .and_then(ComfyMediaAdapter::new)
+                                    {
+                                        Ok(adapter) => {
+                                            let adapter = Arc::new(adapter);
+                                            if let Err(error) = runtime_registry.upsert(adapter.clone()) {
+                                                warn!(error = %error, "[media] failed to refresh local ComfyUI adapter");
+                                            } else {
+                                                registered_comfy_port = runtime_status.port;
+                                                worker.track_comfy_adapter(
+                                                    COMFY_LOCAL_PROVIDER_ID,
+                                                    adapter,
+                                                );
+                                                comfy_streams.remove(COMFY_LOCAL_PROVIDER_ID);
+                                                next_event_connect.remove(COMFY_LOCAL_PROVIDER_ID);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            warn!(error = %error, "[media] failed to create local ComfyUI adapter");
+                                        }
+                                    }
+                                } else if (!runtime_status.running || !runtime_status.ready)
+                                    && registered_comfy_port != 0
+                                {
+                                    runtime_registry.remove(COMFY_LOCAL_PROVIDER_ID);
+                                    worker.forget_comfy_adapter(COMFY_LOCAL_PROVIDER_ID);
+                                    registered_comfy_port = 0;
+                                    comfy_streams.remove(COMFY_LOCAL_PROVIDER_ID);
+                                    next_event_connect.remove(COMFY_LOCAL_PROVIDER_ID);
+                                }
+                                match worker.run_batch().await {
+                                    Ok(runs) => {
+                                        for run in runs {
+                                        let workspace_id = media_event_service
+                                            .get_node(&run.node_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|node| node.workspace_id);
+                                        let _ = app_handle.emit(
+                                            "media-job-changed",
+                                            serde_json::json!({
+                                                "type": "media-job-changed",
+                                                "workspaceId": workspace_id,
+                                                "runId": run.id,
+                                                "nodeId": run.node_id,
+                                                "status": run.status,
+                                                "progress": run.progress,
+                                                "assetIds": run.output_asset_ids,
+                                                "errorCode": run.error_code,
+                                                "errorMessage": run.error_message,
+                                            }),
+                                        );
+                                        }
+                                    }
+                                    Err(error) => warn!(error = %error, "[media] worker iteration failed"),
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             info!(
-                "[boot] +{}ms: usage stats and session index background jobs started",
+                "[boot] +{}ms: usage stats, session index, and media background jobs started",
                 boot_t0.elapsed().as_millis()
             );
 
@@ -2334,11 +2865,9 @@ pub fn run() {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                WindowEvent::Focused(true) => {
-                    if window.label() == "main" {
-                        if let Some(ww) = window.app_handle().get_webview_window("main") {
-                            force_webview_focus(&ww);
-                        }
+                WindowEvent::Focused(true) if window.label() == "main" => {
+                    if let Some(ww) = window.app_handle().get_webview_window("main") {
+                        force_webview_focus(&ww);
                     }
                 }
                 _ => {}
@@ -2355,6 +2884,13 @@ pub fn run() {
             // 终端命令
             cancel_terminal_launch,
             create_terminal_session,
+            start_pi_rpc_session,
+            list_pi_rpc_sessions,
+            get_pi_rpc_session,
+            prompt_pi_rpc_session,
+            abort_pi_rpc_session,
+            get_pi_rpc_state,
+            stop_pi_rpc_session,
             adopt_terminal_session,
             release_terminal_session,
             write_terminal,
@@ -2373,6 +2909,12 @@ pub fn run() {
             get_terminal_output,
             get_terminal_recent_output,
             get_terminal_replay_snapshot,
+            resolve_terminal_path_link,
+            run_terminal_path_link_action,
+            set_hidden_terminal_sessions,
+            ack_terminal_output,
+            get_terminal_recovery_snapshot,
+            upload_terminal_checkpoint,
             record_terminal_input,
             query_context_usage,
             query_usage_stats,
@@ -2380,6 +2922,13 @@ pub fn run() {
             list_session_index,
             refresh_session_index,
             check_codex_rollout_exists,
+            get_terminal_task_queue,
+            stage_terminal_task_queue_clipboard_image,
+            add_terminal_task_queue_item,
+            delete_terminal_task_queue_item,
+            clear_terminal_task_queue,
+            update_terminal_task_queue,
+            retry_terminal_task_queue_item,
             // 窗口命令
             browser_create,
             browser_set_bounds,
@@ -2524,6 +3073,8 @@ pub fn run() {
             update_workspace_project_alias,
             update_workspace_provider,
             update_workspace_path,
+            set_workspace_archived,
+            set_workspace_project_archived,
             update_workspace,
             reorder_workspaces,
             scan_workspace_directory,
@@ -2545,6 +3096,9 @@ pub fn run() {
             generate_claude_md,
             get_log_dir,
             trigger_notification,
+            // IM 外推命令
+            test_im_channel,
+            get_im_bridge_status,
             // Provider 命令
             list_launch_profiles,
             get_launch_profile,
@@ -2569,6 +3123,7 @@ pub fn run() {
             detect_system_provider,
             read_config_dir_info,
             open_path_in_explorer,
+            get_display_server,
             // Todo 命令
             create_todo,
             get_todo,
@@ -2580,6 +3135,7 @@ pub fn run() {
             get_todo_stats,
             toggle_todo_my_day,
             check_todo_reminders,
+            list_todo_activities,
             add_todo_subtask,
             update_todo_subtask,
             delete_todo_subtask,
@@ -2679,6 +3235,18 @@ pub fn run() {
             update_ssh_machine,
             remove_ssh_machine,
             check_ssh_connectivity,
+            ssh_fs_list_directory,
+            ssh_fs_configure_password,
+            ssh_fs_read_file,
+            ssh_fs_read_image,
+            ssh_fs_write_file,
+            ssh_fs_create_file,
+            ssh_fs_create_directory,
+            ssh_fs_rename_entry,
+            ssh_fs_delete_entry,
+            ssh_fs_upload_file,
+            ssh_fs_download_file,
+            ssh_fs_set_permissions,
             // WSL 发现命令
             discover_wsl_distros,
             // Process Monitor 命令
@@ -2713,6 +3281,11 @@ pub fn run() {
             restart_shared_mcp_server,
             update_shared_mcp_global_config,
             import_shared_mcp_from_claude,
+            // DeepSeek Harness（dsh）实例命令
+            start_dsh_instance,
+            stop_dsh_instance,
+            list_dsh_instances,
+            get_dsh_instance,
             // Web access 命令
             get_web_access_status,
             start_web_access,
@@ -2731,9 +3304,44 @@ pub fn run() {
             clear_layout_snapshot,
             load_session_output,
             clear_session_output,
+            prune_stale_session_outputs,
             list_workspace_snapshots,
             get_workspace_snapshot,
             delete_workspace_snapshot,
+            // Media canvas commands
+            get_comfy_runtime_status,
+            get_comfy_system_stats,
+            start_comfy_runtime,
+            stop_comfy_runtime,
+             restart_comfy_runtime,
+             free_comfy_memory,
+             get_comfy_object_info,
+             get_media_provider_capabilities,
+             create_media_node,
+            get_media_node,
+            list_media_nodes,
+            update_media_node,
+            delete_media_node,
+            create_media_run,
+            get_media_run,
+            resolve_media_asset,
+             list_media_runs,
+             list_recoverable_media_runs,
+             get_media_queue_snapshot,
+             get_media_scheduler_snapshot,
+             cancel_media_run,
+             retry_media_run,
+             replay_media_run,
+             set_media_run_priority,
+             transition_media_run,
+            create_media_asset,
+            stage_media_input,
+            get_media_asset,
+            list_media_assets,
+            create_media_edge,
+            get_media_edge,
+            list_media_edges,
+            delete_media_edge,
             // Wallpaper 命令
             import_wallpaper,
             list_wallpapers,
@@ -2742,7 +3350,7 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(move |_app_handle, event| {
+        .run(move |app_handle, event| {
             // 注：macOS 的 RunEvent::Opened 已由 tauri-plugin-deep-link 转成 on_open_url（见 setup），
             // 这里不再手动处理，避免重复分发同一个导入链接。
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
@@ -2753,6 +3361,8 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 info!("[cleanup] Application exiting, cleaning up resources...");
+
+                app_handle.state::<Arc<TaskQueueWorker>>().stop();
 
                 // 在 cleanup_all() 前保存终端输出到文件
                 let outputs = terminal_cleanup.get_all_session_outputs();
@@ -2776,6 +3386,7 @@ pub fn run() {
                 if let Err(e) = usage_stats_cleanup.flush_pending() {
                     error!("[cleanup] Failed to flush usage stats: {}", e);
                 }
+                tauri::async_runtime::block_on(pi_rpc_cleanup.cleanup_all());
                 terminal_cleanup.cleanup_all();
                 history_cleanup.stop_all_watching();
                 workspace_cleanup.stop_watcher();

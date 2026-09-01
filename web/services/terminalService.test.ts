@@ -27,7 +27,9 @@ describe("terminalService", () => {
   });
 
   describe("多订阅分发（星标镜像：同一会话多视图）", () => {
-    type OutputHandler = (event: { payload: { sessionId: string; data: string } }) => void;
+    type OutputHandler = (
+      event: { payload: { sessionId: string; data: string; endSeq?: number } },
+    ) => void;
 
     async function getOutputHandler(): Promise<OutputHandler> {
       const { getCurrentWebview } = await import("@tauri-apps/api/webview");
@@ -77,12 +79,28 @@ describe("terminalService", () => {
 
       const first = vi.fn();
       await terminalService.registerOutput("s-flush", first);
-      expect(first).toHaveBeenCalledWith("early");
+      expect(first).toHaveBeenCalledWith("early", undefined);
 
       const second = vi.fn();
       await terminalService.registerOutput("s-flush", second);
       // 第二订阅者不吃缓冲（缓冲已清），走 replay 快照铺底
       expect(second).not.toHaveBeenCalled();
+    });
+
+    it("flush 透传 endSeq（不透传会让该会话永久拍不出 checkpoint）", async () => {
+      mockTauriInvoke({});
+      const warmup = vi.fn();
+      const unsubWarmup = await terminalService.registerOutput("s-flush-seq-init", warmup);
+      unsubWarmup();
+      const handler = await getOutputHandler();
+      handler({ payload: { sessionId: "s-flush-seq", data: "early", endSeq: 42 } });
+
+      const first = vi.fn();
+      await terminalService.registerOutput("s-flush-seq", first);
+      // 旧实现在 flush 时调的是 callback(data)，丢掉了 endSeq —— 这批 chunk 的
+      // received 记了、written 永远记不上，anchorCandidate 恒 null
+      // （terminalOutputSeqTracker.ts:109），该会话此后再也拍不出 checkpoint。
+      expect(first).toHaveBeenCalledWith("early", 42);
     });
 
     it("detachOutput clears all subscribers (kill-path semantics)", async () => {
@@ -300,9 +318,12 @@ describe("terminalService", () => {
       await vi.advanceTimersByTimeAsync(8);
       await Promise.all([first, second, third]);
 
+      // 同源的三段仍合成一次写入；source 随请求过去，后端据此决定回显开着时
+      // 该不该抑制（用户按键不抑制，前端代答的查询回复才抑制）。
       expect(invoke).toHaveBeenCalledWith("write_terminal", {
         sessionId: "session-1",
         data: "abc",
+        source: "user-keyboard",
       });
       expect((invoke as ReturnType<typeof vi.fn>).mock.calls.filter(([cmd]) => cmd === "write_terminal")).toHaveLength(1);
     });
@@ -411,6 +432,31 @@ describe("terminalService", () => {
       });
     });
 
+    it("读取快照后保留此前探测到的进程内 backend 模式", async () => {
+      mockTauriInvoke({
+        get_terminal_daemon_client_info: {
+          mode: "in-process",
+          claimsSupported: false,
+        },
+        get_terminal_adoption_snapshot: {
+          claimsSupported: false,
+          capturedAtMs: 1,
+          complete: true,
+          sessions: [],
+          claims: {},
+          provenance: {},
+        },
+      });
+
+      await terminalService.getDaemonClientInfo();
+      await terminalService.getAdoptionSnapshot();
+
+      expect(terminalService.getCachedDaemonClientInfo()).toMatchObject({
+        mode: "in-process",
+        claimsSupported: false,
+      });
+    });
+
     it("claim 和 detach 分别调用 adopt/release IPC", async () => {
       mockTauriInvoke({
         adopt_terminal_session: true,
@@ -422,6 +468,81 @@ describe("terminalService", () => {
 
       expect(invoke).toHaveBeenCalledWith("adopt_terminal_session", { sessionId: "session-1" });
       expect(invoke).toHaveBeenCalledWith("release_terminal_session", { sessionId: "session-1" });
+    });
+  });
+
+  describe("endSeq 记账接线（M3b-2）", () => {
+    type SeqOutputHandler = (event: {
+      payload: { sessionId: string; data: string; endSeq?: number };
+    }) => void;
+
+    async function getSeqOutputHandler(): Promise<SeqOutputHandler> {
+      const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+      const listenMock = vi.mocked(getCurrentWebview().listen);
+      const entry = listenMock.mock.calls.find(([event]) => event === "terminal-output");
+      expect(entry).toBeDefined();
+      return entry![1] as unknown as SeqOutputHandler;
+    }
+
+    it("带 endSeq 的输出推进 tracker 的 received（in-flight 禁拍可观测），并把 endSeq 传给订阅者", async () => {
+      const { _resetSeqTrackersForTest, anchorCandidate, reanchorSeq } = await import(
+        "@/components/panes/terminalOutputSeqTracker"
+      );
+      _resetSeqTrackersForTest();
+      mockTauriInvoke({});
+      const subscriber = vi.fn();
+      await terminalService.registerOutput("s-seq", subscriber);
+      reanchorSeq("s-seq", 4, 1);
+      expect(anchorCandidate("s-seq")).toEqual({ anchorSeq: 4, checkpointEpoch: 1 });
+
+      const handler = await getSeqOutputHandler();
+      handler({ payload: { sessionId: "s-seq", data: "a" } });
+      // 无 endSeq（旧 daemon/轮询降级）：记账不动
+      expect(anchorCandidate("s-seq")).toEqual({ anchorSeq: 4, checkpointEpoch: 1 });
+
+      handler({ payload: { sessionId: "s-seq", data: "b", endSeq: 9 } });
+      // received 推进到 9，written 还在 4 → in-flight 禁拍
+      expect(anchorCandidate("s-seq")).toBeNull();
+      expect(subscriber).toHaveBeenCalledWith("b", 9);
+      _resetSeqTrackersForTest();
+    });
+
+    it("desync 事件作废 seq 记账（即使无 desync 订阅者）", async () => {
+      const { _resetSeqTrackersForTest, anchorCandidate, reanchorSeq } = await import(
+        "@/components/panes/terminalOutputSeqTracker"
+      );
+      _resetSeqTrackersForTest();
+      mockTauriInvoke({});
+      // 注册任一监听器以初始化全局 listeners
+      await terminalService.registerOutput("s-desync", vi.fn());
+      reanchorSeq("s-desync", 10, 2);
+
+      const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+      const listenMock = vi.mocked(getCurrentWebview().listen);
+      const entry = listenMock.mock.calls.find(([event]) => event === "terminal-desync");
+      expect(entry).toBeDefined();
+      const handler = entry![1] as unknown as (event: {
+        payload: { sessionId: string };
+      }) => void;
+      handler({ payload: { sessionId: "s-desync" } });
+
+      expect(anchorCandidate("s-desync")).toBeNull();
+      _resetSeqTrackersForTest();
+    });
+
+    it("killSession 清掉 seq 记账（会话键卫星态随销毁回收）", async () => {
+      const { _resetSeqTrackersForTest, anchorCandidate, reanchorSeq } = await import(
+        "@/components/panes/terminalOutputSeqTracker"
+      );
+      _resetSeqTrackersForTest();
+      mockTauriInvoke({ kill_terminal_idempotent: undefined });
+      reanchorSeq("s-kill", 10, 2);
+      expect(anchorCandidate("s-kill")).not.toBeNull();
+
+      await terminalService.killSession("s-kill");
+
+      expect(anchorCandidate("s-kill")).toBeNull();
+      _resetSeqTrackersForTest();
     });
   });
 

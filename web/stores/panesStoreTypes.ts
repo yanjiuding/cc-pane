@@ -11,11 +11,14 @@ import type {
   SplitDirection,
   SshConnectionInfo,
   Tab,
+  TerminalPaneNode,
   TerminalRestoreBlockedReason,
   TerminalStatusInfo,
   WslLaunchInfo,
 } from "@/types";
 import type { LayoutPresetId } from "@/types/pane";
+import type { DestroyReason } from "@/lib/tabLifecycle/destroyPipeline";
+import type { TabViewState } from "@/lib/tabLifecycle/tabViewState";
 import type { BrowserTabActions } from "./browserTabActions";
 
 export interface CreateTabOptions {
@@ -24,6 +27,15 @@ export interface CreateTabOptions {
   /** One-shot identity already used when the caller created the PTY before opening the tab. */
   launchId?: string;
   sessionId?: string;
+  /**
+   * 调用方预分配的出生锚点（tab id + terminal-pane id）。
+   *
+   * 后端在创建 PTY 时就把这两个 id 写进了不可变出生凭证——前端必须原样采用，
+   * 自己 `generateId` 会让凭证锚点与真实窗格对不上，该会话重启后无法自动接管
+   * （凭证 `ON CONFLICT DO NOTHING`，事后补不回来）。
+   */
+  tabId?: string;
+  terminalPaneId?: string;
   resumeId?: string;
   workspaceName?: string;
   providerId?: string;
@@ -103,7 +115,15 @@ export interface StarredTabShortcut {
 
 export interface CloseTabBySessionIdResult {
   closed: number;
-  blockedByPinned: number;
+}
+
+/** removeTabsInternal 的调用方选项。 */
+export interface RemoveTabsInternalOptions {
+  /**
+   * 已由调用方保护、不得 kill 的会话集合（snapshot-apply 差集复核用）。
+   * 树操作阶段不读——只在回收管线（destroyPipeline.commitResourceDestroy）消费。
+   */
+  protectSessionIds?: ReadonlySet<string>;
 }
 
 export interface ClosedTabSnapshot {
@@ -123,6 +143,38 @@ export interface ClosedTabSnapshot {
   ssh?: SshConnectionInfo;
   wsl?: WslLaunchInfo;
   machineName?: string;
+  /**
+   * 以下三个是「标签在布局里的身份」，不是创建参数（docs/78）。
+   * 不存它们的话，撤销出来的标签会丢掉置顶/星标状态与父子关系——
+   * 用户看到的是「恢复了，但不是原来那个」。
+   */
+  pinned?: boolean;
+  starred?: boolean;
+  parentTabId?: string;
+  /**
+   * 启动附加项（yolo / skipMcp / appendSystemPrompt / adapterOptions）。
+   * initialPrompt 在存快照时就已剥掉——撤销出来的会话不得重放首启 prompt。
+   */
+  launchExtras?: LaunchExtras;
+  /**
+   * 分屏结构（docs/78 批4）。只有多格 tab 才存：单格由 addTab 自然重建。
+   * 存的是**已过重置清单**的树（resetTerminalTreeForRelaunch），里面绝无
+   * 活会话字段——撤销恢复的是「布局与启动身份」，不是死掉的 PTY。
+   */
+  terminalRootPane?: TerminalPaneNode;
+  /**
+   * 非终端标签的撤销（docs/78）。缺省 = terminal（历史快照兼容）。
+   * browser 存 URL、editor 存 filePath。
+   */
+  contentType?: "terminal" | "browser" | "editor";
+  browserUrl?: string;
+  filePath?: string;
+  /**
+   * 组件级视图状态（docs/78 批4 的 onPersist）：editor 光标等。
+   * 与上面的字段分工——那些是标签数据（组件没挂载也读得到），这个只活在
+   * 组件实例里，由组件上报到 lib/tabLifecycle/tabViewState。
+   */
+  viewState?: TabViewState;
 }
 
 export interface PanesState extends BrowserTabActions {
@@ -153,12 +205,10 @@ export interface PanesState extends BrowserTabActions {
   split: (paneId: string, direction: SplitDirection) => void;
   splitRight: (paneId: string) => void;
   splitDown: (paneId: string) => void;
-  closePane: (paneId: string) => void;
   resizePanes: (paneId: string, sizes: number[]) => void;
   applyLayoutPreset: (preset: LayoutPresetId) => void;
   /** layoutId 省略 = 当前布局。传入时往该布局的树里写，不切换当前布局。 */
   addTab: (paneId: string, opts: CreateTabOptions, layoutId?: string) => void;
-  closeTab: (paneId: string, tabId: string) => void;
   togglePinTab: (paneId: string, tabId: string) => void;
   toggleStarTab: (tabId: string) => void;
   starredTabs: () => StarredTabShortcut[];
@@ -181,9 +231,28 @@ export interface PanesState extends BrowserTabActions {
     opts: CreateTabOptions,
     layoutId?: string,
   ) => void;
-  closeTabsToLeft: (paneId: string, tabId: string) => void;
-  closeTabsToRight: (paneId: string, tabId: string) => void;
-  closeOtherTabs: (paneId: string, tabId: string) => void;
+  /**
+   * 唯一逐-tab 销毁出口（docs/78）：资源回收（destroyPipeline.commitResourceDestroy）+ 树 splice + closedTabs +
+   * poppedOut/fullscreen 附属清理；资源回收由 destroyPipeline.commitResourceDestroy 执行。
+   * 幂等——找不到的 tabId 静默跳过。
+   */
+  removeTabsInternal: (
+    tabIds: string[],
+    reason: DestroyReason,
+    opts?: RemoveTabsInternalOptions,
+  ) => void;
+  /** 「关一格」：关掉分屏 tab 里的一个终端 leaf（最后一格不关，调用方改走 removeTabsInternal）。 */
+  removeTerminalLeafInternal: (
+    tabId: string,
+    terminalPaneId: string,
+    reason: DestroyReason,
+  ) => void;
+  /**
+   * 纯树操作、**零销毁语义**：只收「tab 已全部搬走」的空 pane（moveTab 系专用）。
+   * 非空 pane 一律 no-op + dev 告警——这是硬守卫，防止搬空 pane 的路径
+   * 沾上杀会话副作用后拖动标签误杀会话。
+   */
+  removeEmptyPane: (paneId: string) => void;
   selectTab: (paneId: string, tabId: string) => void;
   setActivePane: (paneId: string) => void;
   updateTabSession: (
@@ -203,7 +272,6 @@ export interface PanesState extends BrowserTabActions {
   removeTerminalLaunch: (tabId: string, terminalPaneId: string) => void;
   setActiveTerminalPane: (tabId: string, terminalPaneId: string) => void;
   splitTerminalPane: (tabId: string, terminalPaneId: string, direction: SplitDirection) => void;
-  closeTerminalPane: (tabId: string, terminalPaneId: string) => void;
   resizeTerminalPanes: (tabId: string, terminalPaneId: string, sizes: number[]) => void;
   openProject: (opts: CreateTabOptions) => void;
   openProjectInPane: (paneId: string, opts: CreateTabOptions) => void;
@@ -272,10 +340,21 @@ export interface PanesState extends BrowserTabActions {
     terminalPaneId: string,
     savedSessionId: string,
   ) => void;
+  /** Detach a blocked legacy-daemon session before explicitly cold-restoring it. */
+  beginTerminalColdRestore: (tabId: string, terminalPaneId: string) => string | null;
+  /** Commit or roll back the explicit cold restore after the old PTY kill resolves. */
+  finishTerminalColdRestore: (
+    tabId: string,
+    terminalPaneId: string,
+    previousSessionId: string,
+    succeeded: boolean,
+  ) => void;
   setTerminalRestoreBlocked: (
     tabId: string,
     terminalPaneId: string,
     reason: TerminalRestoreBlockedReason | undefined,
+    /** 被拦下的候选会话 id，供阻断面板提供手动接管出口 */
+    sessionId?: string,
   ) => void;
   setSessionLeaseReadOnly: (sessionId: string, readOnly: boolean) => void;
   canCreateTerminalSession: (

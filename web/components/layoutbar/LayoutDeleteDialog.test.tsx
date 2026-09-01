@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TFunction } from "i18next";
 import LayoutDeleteDialog, { type DeleteSummary } from "./LayoutDeleteDialog";
 import { usePanesStore } from "@/stores";
-import { createPanel } from "@/stores/paneTreeHelpers";
+import { createPanel } from "@/lib/paneTree";
 
 const callOrder: string[] = [];
 
@@ -27,6 +27,27 @@ vi.mock("@/services", async (importOriginal) => {
       killSession: (id: string) => killSession(id),
     },
     getPoppedTabs: () => getPoppedTabs(),
+    markTabReclaimed: (id: string) => markTabReclaimed(id),
+  };
+});
+
+// B1-08 起回收由 destroyPipeline 执行，它从下面这两个模块**直接**导入
+// （不经 @/services 桶文件），所以观察点必须同时打在这里——只 mock 桶文件
+// 会看不到任何调用，测试会误报「语义退化」。
+vi.mock("@/services/terminalService", () => ({
+  terminalService: {
+    detachOutput: (id: string) => detachOutput(id),
+    detachExit: (id: string) => detachExit(id),
+    killSession: (id: string) => killSession(id),
+  },
+}));
+
+vi.mock("@/services/popupWindowService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/popupWindowService")>();
+  return {
+    ...actual,
+    getPoppedTabs: () => getPoppedTabs(),
+    isTabPoppedOut: (id: string) => getPoppedTabs().has(id),
     markTabReclaimed: (id: string) => markTabReclaimed(id),
   };
 });
@@ -142,5 +163,35 @@ describe("LayoutDeleteDialog side effects", () => {
     // 关闭失败后未标记回收，但仍完成删除
     expect(markTabReclaimed).not.toHaveBeenCalled();
     expect(callOrder).toContain("deleteLayout");
+  });
+});
+
+describe("杀集口径（坏味道审计 D 的 bug 修复）", () => {
+  it("恢复中的会话（仅 savedSessionId）必须进杀集——窄口径会漏成孤儿", async () => {
+    const { summarizeLayoutDelete } = await import("./LayoutDeleteDialog");
+    const layout = {
+      id: "l1",
+      name: "L1",
+      kind: "normal" as const,
+      activePaneId: "p1",
+      rootPane: {
+        type: "panel" as const,
+        id: "p1",
+        activeTabId: "t1",
+        tabs: [{
+          id: "t1", title: "restoring", contentType: "terminal" as const,
+          projectId: "p", projectPath: "/tmp/p", sessionId: null,
+          restoring: true,
+          terminalRootPane: {
+            type: "leaf" as const, id: "leaf-1",
+            sessionId: null, savedSessionId: "sess-restoring",
+          },
+          activeTerminalPaneId: "leaf-1",
+        }],
+      },
+    };
+
+    const summary = summarizeLayoutDelete(layout as never);
+    expect(summary.sessionIds).toContain("sess-restoring");
   });
 });

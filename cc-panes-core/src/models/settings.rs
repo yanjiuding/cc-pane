@@ -55,6 +55,35 @@ pub struct AppSettings {
     pub orchestrator: OrchestratorSettings,
     #[serde(default)]
     pub wallpaper: WallpaperSettings,
+    #[serde(default)]
+    pub im: ImSettings,
+}
+
+/// IM 外推通知设置（钉钉/企业微信/飞书等群机器人）。
+///
+/// 与桌面通知（NotificationSettings）刻意分离：`only_when_unfocused` 对 IM
+/// 语义相反——用户不在电脑前才最需要 IM 推送，故默认聚焦时也推。
+/// 渠道凭证沿用 config.toml 明文现状（与 Provider API key 同级）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 窗口聚焦时是否仍外推（默认 true；关掉后聚焦时跳过外推）
+    #[serde(default = "default_true")]
+    pub push_when_focused: bool,
+    #[serde(default)]
+    pub channels: Vec<cc_notify::ChannelConfig>,
+}
+
+impl Default for ImSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            push_when_focused: true,
+            channels: Vec::new(),
+        }
+    }
 }
 
 /// Local History 全局设置。项目级配置只有在该开关开启时才生效。
@@ -80,6 +109,7 @@ impl AppSettings {
             self.terminal.auto_adopt_daemon_sessions = true;
             self.settings_version = SETTINGS_VERSION_AUTO_ADOPT_DEFAULT_ON;
         }
+        self.theme.merge_missing_defaults();
         self.terminal.merge_missing_defaults();
         self.shortcuts.merge_missing_defaults();
         self.voice.merge_missing_defaults();
@@ -368,7 +398,24 @@ pub struct ProxySettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeSettings {
-    pub mode: String, // "light" | "dark" | "system"
+    pub mode: String, // theme preset id | "light" | "dark" | "system"
+    #[serde(default = "default_theme_shape")]
+    pub shape: String,
+}
+
+fn default_theme_shape() -> String {
+    "soft".to_string()
+}
+
+impl ThemeSettings {
+    pub fn merge_missing_defaults(&mut self) {
+        if !matches!(
+            self.shape.as_str(),
+            "soft" | "slab" | "sharp" | "glass" | "panel" | "carbon"
+        ) {
+            self.shape = default_theme_shape();
+        }
+    }
 }
 
 /// 终端设置
@@ -386,6 +433,27 @@ pub struct TerminalSettings {
     /// 终端渲染器: "auto" | "webgl" | "dom"
     #[serde(default = "default_terminal_renderer_mode")]
     pub renderer_mode: String,
+    /// 按 CLI 覆盖终端缓冲模式: cliToolId -> "strip"(剥 alt-screen 保滚动历史) | "native"(原样透传)。
+    /// None/缺省时前端按内置默认(claude=strip, 其余=native), 见 docs/73 §2.x。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_buffer_modes: Option<std::collections::HashMap<String, String>>,
+    /// Display context usage indicators in terminal status bars.
+    #[serde(default = "default_true")]
+    pub show_context_usage: bool,
+    /// Display the bottom status bar of each terminal tab. When off, the whole
+    /// status bar (cli label / model / effort / context usage / project path)
+    /// collapses and the tab gains the vertical space.
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
+    /// Show the per-session task queue and allow backend automatic dispatch.
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
+    pub task_queue_enabled: bool,
+    /// Show local file and directory paths in terminal output as clickable links.
+    #[serde(default = "default_true")]
+    pub path_links_enabled: bool,
     /// 用户选择的 Shell ID（如 "pwsh", "cmd", "git-bash"），None 表示自动探测
     #[serde(default)]
     pub shell: Option<String>,
@@ -410,6 +478,10 @@ pub struct TerminalSettings {
     /// 禁用 daemon 孤儿会话回收（true = 永不回收）。取代旧的"TTL=0 表示永不过期"语义。
     #[serde(default)]
     pub daemon_orphan_reaper_disabled: bool,
+    /// 跨端快照覆盖的差集真杀开闸（默认 false = 只打 would-kill 观察日志）。
+    /// 开闸前提：观察期零误报（与孤儿对账 GC 逐条互证），见 docs/78。
+    #[serde(default)]
+    pub snapshot_apply_kill_enabled: bool,
     /// 启动时自动认领 daemon 中的无主会话（docs/61 阶段 3）。
     ///
     /// 默认开启；严格 provenance、daemon generation、birth nonce 与原 leaf 锚点匹配
@@ -448,6 +520,14 @@ impl TerminalSettings {
         }
         if !matches!(self.renderer_mode.as_str(), "auto" | "webgl" | "dom") {
             self.renderer_mode = default_terminal_renderer_mode();
+        }
+        // 缓冲模式覆盖只认 strip/native；无效值整项剔除（前端对未知值也会回退默认，
+        // 这里清掉是为了别让 config.toml 里积累脏值）。空表退化为 None。
+        if let Some(modes) = &mut self.cli_buffer_modes {
+            modes.retain(|_, mode| matches!(mode.as_str(), "strip" | "native"));
+            if modes.is_empty() {
+                self.cli_buffer_modes = None;
+            }
         }
         // 旧默认 0 =“永不过期”已废弃：无法区分显式 0 与旧默认落盘的 0，
         // 一律升为默认 TTL；确要禁用的用户改用 daemon_orphan_reaper_disabled。
@@ -659,6 +739,17 @@ pub struct VoiceSettings {
     pub mimo_base_url: String,
     #[serde(default = "default_voice_mimo_model")]
     pub mimo_model: String,
+    /// 自定义 OpenAI 兼容 provider（/v1/audio/transcriptions multipart）。
+    /// apiKey 允许为空——本地 whisper.cpp server / faster-whisper 无鉴权。
+    #[serde(default)]
+    pub custom_api_key: String,
+    #[serde(default = "default_voice_custom_base_url")]
+    pub custom_base_url: String,
+    #[serde(default = "default_voice_custom_model")]
+    pub custom_model: String,
+    /// 录音先在前端转成 WAV 再发送（目标服务不支持 WebM 时开启）
+    #[serde(default)]
+    pub custom_prefer_wav: bool,
     /// 可选语种；为空时交给模型自动识别
     #[serde(default)]
     pub language: Option<String>,
@@ -673,7 +764,7 @@ pub struct VoiceSettings {
 
 impl VoiceSettings {
     pub fn merge_missing_defaults(&mut self) {
-        if !matches!(self.provider.as_str(), "dashscope" | "mimo") {
+        if !matches!(self.provider.as_str(), "dashscope" | "mimo" | "custom") {
             self.provider = default_voice_provider();
         }
         if !matches!(self.region.as_str(), "cn" | "intl") {
@@ -689,6 +780,18 @@ impl VoiceSettings {
         }
         if self.mimo_model.trim().is_empty() {
             self.mimo_model = default_voice_mimo_model();
+        }
+        if self.custom_base_url.trim().is_empty() {
+            self.custom_base_url = default_voice_custom_base_url();
+        } else {
+            self.custom_base_url = self
+                .custom_base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+        }
+        if self.custom_model.trim().is_empty() {
+            self.custom_model = default_voice_custom_model();
         }
         if let Some(language) = self.language.as_ref() {
             if language.trim().is_empty() {
@@ -948,6 +1051,14 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
+}
+
 fn default_voice_provider() -> String {
     "dashscope".to_string()
 }
@@ -966,6 +1077,14 @@ fn default_voice_mimo_base_url() -> String {
 
 fn default_voice_mimo_model() -> String {
     "mimo-v2.5".to_string()
+}
+
+fn default_voice_custom_base_url() -> String {
+    "http://127.0.0.1:8080/v1".to_string()
+}
+
+fn default_voice_custom_model() -> String {
+    "whisper-1".to_string()
 }
 
 fn default_voice_max_record_seconds() -> u32 {
@@ -1066,6 +1185,7 @@ impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
             mode: "dark".to_string(),
+            shape: default_theme_shape(),
         }
     }
 }
@@ -1080,12 +1200,18 @@ impl Default for TerminalSettings {
             scrollback: crate::constants::terminal::DEFAULT_SCROLLBACK,
             theme_mode: default_terminal_theme_mode(),
             renderer_mode: default_terminal_renderer_mode(),
+            cli_buffer_modes: None,
+            show_context_usage: true,
+            show_status_bar: true,
+            task_queue_enabled: true,
+            path_links_enabled: true,
             shell: None,
             disable_conpty_sanitize: None,
             resume_id_backfill_enabled: None,
             daemon_enabled: true,
             daemon_orphan_ttl_minutes: default_daemon_orphan_ttl_minutes(),
             daemon_orphan_reaper_disabled: false,
+            snapshot_apply_kill_enabled: false,
             auto_adopt_daemon_sessions: true,
             lower_session_priority: true,
             session_cpu_weight: None,
@@ -1100,6 +1226,7 @@ impl Default for ShortcutSettings {
         bindings.insert("toggle-fullscreen".to_string(), "F11".to_string());
         bindings.insert("new-tab".to_string(), "Ctrl+T".to_string());
         bindings.insert("close-tab".to_string(), "Ctrl+W".to_string());
+        bindings.insert("reopen-closed-tab".to_string(), "Ctrl+Shift+T".to_string());
         bindings.insert("settings".to_string(), "Ctrl+,".to_string());
         bindings.insert("command-palette".to_string(), "Ctrl+K".to_string());
         bindings.insert("toggle-layouts".to_string(), "Ctrl+Alt+L".to_string());
@@ -1161,6 +1288,10 @@ impl Default for VoiceSettings {
             mimo_api_key: String::new(),
             mimo_base_url: default_voice_mimo_base_url(),
             mimo_model: default_voice_mimo_model(),
+            custom_api_key: String::new(),
+            custom_base_url: default_voice_custom_base_url(),
+            custom_model: default_voice_custom_model(),
+            custom_prefer_wav: false,
             language: None,
             enable_itn: false,
             max_record_seconds: default_voice_max_record_seconds(),
@@ -1291,6 +1422,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn theme_shape_defaults_for_legacy_config() {
+        let settings: ThemeSettings =
+            toml::from_str("mode = \"deep-ink\"").expect("parse legacy theme settings");
+
+        assert_eq!(settings.shape, "soft");
+    }
+
+    #[test]
+    fn theme_shape_preserves_all_supported_values() {
+        for shape in ["soft", "slab", "sharp", "glass", "panel", "carbon"] {
+            let mut settings: ThemeSettings =
+                toml::from_str(&format!("mode = \"deep-ink\"\nshape = \"{shape}\""))
+                    .expect("parse supported theme shape");
+
+            settings.merge_missing_defaults();
+            assert_eq!(settings.shape, shape);
+        }
+    }
+
+    #[test]
+    fn theme_shape_normalizes_invalid_persisted_values() {
+        let mut settings: ThemeSettings =
+            toml::from_str("mode = \"deep-ink\"\nshape = \"glass; color: red\"")
+                .expect("parse untrusted theme shape");
+
+        settings.merge_missing_defaults();
+        assert_eq!(settings.shape, "soft");
+    }
+
+    #[test]
     fn terminal_settings_without_orphan_ttl_defaults_to_24h() {
         // 老 config.toml 无该键时不报错，回落到默认 24h；禁用开关默认关闭。
         let toml_str = r#"
@@ -1306,11 +1467,93 @@ mod tests {
             DEFAULT_DAEMON_ORPHAN_TTL_MINUTES
         );
         assert!(!settings.daemon_orphan_reaper_disabled);
+        assert!(settings.show_context_usage);
     }
 
     #[test]
     fn terminal_settings_enable_auto_adoption_by_default() {
         assert!(TerminalSettings::default().auto_adopt_daemon_sessions);
+        assert!(TerminalSettings::default().show_context_usage);
+        assert!(TerminalSettings::default().show_status_bar);
+        assert!(TerminalSettings::default().path_links_enabled);
+    }
+
+    #[test]
+    fn terminal_settings_without_show_status_bar_defaults_to_true() {
+        // 老 config.toml 不含 showStatusBar：回落 true，不能整段失败。
+        let toml_str = r#"
+            fontSize = 15
+            fontFamily = "monospace"
+            cursorStyle = "block"
+            cursorBlink = false
+            scrollback = 20000
+        "#;
+        let settings: TerminalSettings = toml::from_str(toml_str).expect("parse legacy config");
+        assert!(settings.show_status_bar);
+    }
+
+    #[test]
+    fn terminal_settings_without_task_queue_enabled_defaults_to_true() {
+        let settings: TerminalSettings = toml::from_str(
+            r#"
+            fontSize = 15
+            fontFamily = "monospace"
+            cursorStyle = "block"
+            cursorBlink = false
+            scrollback = 20000
+        "#,
+        )
+        .expect("parse legacy terminal settings");
+
+        assert!(settings.task_queue_enabled);
+    }
+
+    #[test]
+    fn terminal_settings_task_queue_false_round_trips() {
+        let settings = TerminalSettings {
+            task_queue_enabled: false,
+            ..Default::default()
+        };
+
+        let encoded = toml::to_string(&settings).expect("serialize terminal settings");
+        let decoded: TerminalSettings = toml::from_str(&encoded).expect("deserialize settings");
+
+        assert!(!decoded.task_queue_enabled);
+    }
+
+    #[test]
+    fn invalid_task_queue_enabled_only_normalizes_that_field() {
+        let settings: TerminalSettings = toml::from_str(
+            r#"
+            fontSize = 17
+            fontFamily = "preserved"
+            cursorStyle = "bar"
+            cursorBlink = true
+            scrollback = 32100
+            taskQueueEnabled = "yes"
+        "#,
+        )
+        .expect("invalid queue toggle should not reject terminal settings");
+
+        assert!(settings.task_queue_enabled);
+        assert_eq!(settings.font_size, 17);
+        assert_eq!(settings.font_family, "preserved");
+        assert_eq!(settings.cursor_style, "bar");
+        assert!(settings.cursor_blink);
+        assert_eq!(settings.scrollback, 32100);
+    }
+
+    #[test]
+    fn terminal_settings_without_path_links_enabled_defaults_to_true() {
+        let toml_str = r#"
+            fontSize = 15
+            fontFamily = "monospace"
+            cursorStyle = "block"
+            cursorBlink = false
+            scrollback = 20000
+        "#;
+        let settings: TerminalSettings = toml::from_str(toml_str).expect("parse legacy config");
+        assert!(settings.path_links_enabled);
     }
 
     #[test]
@@ -1475,8 +1718,10 @@ mod tests {
 
     #[test]
     fn terminal_merge_missing_defaults_migrates_legacy_scrollback() {
-        let mut settings = TerminalSettings::default();
-        settings.scrollback = crate::constants::terminal::LEGACY_DEFAULT_SCROLLBACK;
+        let mut settings = TerminalSettings {
+            scrollback: crate::constants::terminal::LEGACY_DEFAULT_SCROLLBACK,
+            ..Default::default()
+        };
 
         settings.merge_missing_defaults();
 
@@ -1488,8 +1733,10 @@ mod tests {
 
     #[test]
     fn terminal_merge_missing_defaults_preserves_custom_scrollback() {
-        let mut settings = TerminalSettings::default();
-        settings.scrollback = 5_000;
+        let mut settings = TerminalSettings {
+            scrollback: 5_000,
+            ..Default::default()
+        };
 
         settings.merge_missing_defaults();
 
@@ -1534,8 +1781,10 @@ mod tests {
 
     #[test]
     fn terminal_merge_missing_defaults_resets_invalid_renderer_mode() {
-        let mut settings = TerminalSettings::default();
-        settings.renderer_mode = "unknown".to_string();
+        let mut settings = TerminalSettings {
+            renderer_mode: "unknown".to_string(),
+            ..Default::default()
+        };
 
         settings.merge_missing_defaults();
 
@@ -1543,10 +1792,40 @@ mod tests {
     }
 
     #[test]
-    fn terminal_merge_missing_defaults_normalizes_appearance_values() {
+    fn terminal_merge_missing_defaults_sanitizes_cli_buffer_modes() {
         let mut settings = TerminalSettings::default();
-        settings.font_size = 5;
-        settings.theme_mode = "unknown".to_string();
+        let mut modes = std::collections::HashMap::new();
+        modes.insert("claude".to_string(), "native".to_string());
+        modes.insert("codex".to_string(), "bogus".to_string());
+        settings.cli_buffer_modes = Some(modes);
+
+        settings.merge_missing_defaults();
+
+        let kept = settings
+            .cli_buffer_modes
+            .expect("valid entries should survive");
+        assert_eq!(kept.get("claude").map(String::as_str), Some("native"));
+        assert!(
+            !kept.contains_key("codex"),
+            "invalid value should be dropped"
+        );
+
+        // 全部无效 → 退化为 None，不给 config.toml 留空表。
+        let mut settings = TerminalSettings::default();
+        let mut modes = std::collections::HashMap::new();
+        modes.insert("codex".to_string(), "bogus".to_string());
+        settings.cli_buffer_modes = Some(modes);
+        settings.merge_missing_defaults();
+        assert!(settings.cli_buffer_modes.is_none());
+    }
+
+    #[test]
+    fn terminal_merge_missing_defaults_normalizes_appearance_values() {
+        let mut settings = TerminalSettings {
+            font_size: 5,
+            theme_mode: "unknown".to_string(),
+            ..Default::default()
+        };
 
         settings.merge_missing_defaults();
 
@@ -1597,6 +1876,10 @@ mod tests {
             mimo_api_key: "mimo-test".to_string(),
             mimo_base_url: " https://api.xiaomimimo.com/v1/ ".to_string(),
             mimo_model: String::new(),
+            custom_api_key: String::new(),
+            custom_base_url: " http://127.0.0.1:9000/v1/ ".to_string(),
+            custom_model: String::new(),
+            custom_prefer_wav: false,
             language: Some(" ".to_string()),
             enable_itn: true,
             max_record_seconds: 999,
@@ -1610,8 +1893,26 @@ mod tests {
         assert_eq!(settings.model, "qwen3-asr-flash");
         assert_eq!(settings.mimo_base_url, "https://api.xiaomimimo.com/v1");
         assert_eq!(settings.mimo_model, "mimo-v2.5");
+        assert_eq!(settings.custom_base_url, "http://127.0.0.1:9000/v1");
+        assert_eq!(settings.custom_model, "whisper-1");
         assert_eq!(settings.language, None);
         assert_eq!(settings.max_record_seconds, 60);
+    }
+
+    #[test]
+    fn voice_merge_keeps_custom_provider_and_backfills_legacy_config() {
+        // 老配置没有 custom 字段：serde default 兜底 + merge 回填默认值
+        let legacy: VoiceSettings =
+            serde_json::from_str(r#"{"provider":"custom","dashscopeApiKey":"sk-keep"}"#).unwrap();
+        let mut settings = legacy;
+        settings.merge_missing_defaults();
+
+        assert_eq!(settings.provider, "custom");
+        assert_eq!(settings.dashscope_api_key, "sk-keep");
+        assert_eq!(settings.custom_api_key, "");
+        assert_eq!(settings.custom_base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(settings.custom_model, "whisper-1");
+        assert!(!settings.custom_prefer_wav);
     }
 
     #[test]

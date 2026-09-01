@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useEffect, useRef, lazy, Suspense } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ArrowLeft, Eye, EyeOff, ExternalLink, FolderOpen, FileText, Settings } from "lucide-react";
@@ -12,148 +12,33 @@ import { providerService } from "@/services/providerService";
 import { filesystemService } from "@/services/filesystemService";
 import { isTauriRuntime } from "@/services/runtime";
 import { isJsonFile } from "@/utils/json";
+import { lazyWithRetry } from "@/lib/lazyRetry";
 import ProviderAvatar from "./ProviderAvatar";
+import UnsavedChangesDialog from "./UnsavedChangesDialog";
+import { useProviderFormUnsavedChanges } from "./useProviderFormUnsavedChanges";
 import {
-  PROVIDER_TYPE_META,
+  PROVIDER_TYPE_META, isValidProviderContextWindowTokens,
   type Provider,
-  type ProviderModel,
   type ProviderType,
   type ProviderPreset,
   type ConfigDirInfo,
 } from "@/types/provider";
 import type { KnownCliTool } from "@/types/terminal";
-import ProviderTypeOptions from "./ProviderTypeOptions";
+import ProviderTypeSelect from "./ProviderTypeSelect";
+import {
+  buildConfigJson,
+  createInitialForm,
+  parseConfigJson,
+  type FormState,
+} from "./providerFormState";
 import ProviderModelsEditor from "./ProviderModelsEditor";
 
-const JsonEditor = lazy(() => import("@/components/editor/JsonEditor"));
-
-interface FormState {
-  name: string;
-  providerType: ProviderType;
-  apiKey: string;
-  baseUrl: string;
-  region: string;
-  projectId: string;
-  awsProfile: string;
-  configDir: string;
-  models: ProviderModel[];
-  defaultModelIndex: number | null;
-}
-
-const emptyForm: FormState = {
-  name: "",
-  providerType: "anthropic",
-  apiKey: "",
-  baseUrl: "",
-  region: "",
-  projectId: "",
-  awsProfile: "",
-  configDir: "",
-  models: [],
-  defaultModelIndex: null,
-};
-
-/** 根据 Provider 类型，从表单字段构建 {"env": {...}} JSON 字符串 */
-function buildConfigJson(form: FormState): string {
-  const env: Record<string, string> = {};
-  switch (form.providerType) {
-    case "anthropic":
-      if (form.apiKey) env["ANTHROPIC_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["ANTHROPIC_BASE_URL"] = form.baseUrl;
-      break;
-    case "bedrock":
-      env["CLAUDE_CODE_USE_BEDROCK"] = "1";
-      if (form.region) env["AWS_REGION"] = form.region;
-      if (form.awsProfile) env["AWS_PROFILE"] = form.awsProfile;
-      break;
-    case "vertex":
-      env["CLAUDE_CODE_USE_VERTEX"] = "1";
-      if (form.region) env["CLOUD_ML_REGION"] = form.region;
-      if (form.projectId) env["ANTHROPIC_VERTEX_PROJECT_ID"] = form.projectId;
-      break;
-    case "proxy":
-      if (form.apiKey) env["ANTHROPIC_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["ANTHROPIC_BASE_URL"] = form.baseUrl;
-      break;
-    case "open_ai":
-      if (form.apiKey) env["CODEX_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["OPENAI_BASE_URL"] = form.baseUrl;
-      break;
-    case "gemini":
-      if (form.apiKey) env["GEMINI_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["GEMINI_API_BASE"] = form.baseUrl;
-      break;
-    case "kimi":
-      if (form.apiKey) env["KIMI_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["KIMI_BASE_URL"] = form.baseUrl;
-      break;
-    case "glm":
-      if (form.apiKey) env["ZAI_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["ZAI_BASE_URL"] = form.baseUrl;
-      break;
-    case "opencode":
-      if (form.apiKey) env["OPENAI_API_KEY"] = form.apiKey;
-      if (form.baseUrl) env["OPENAI_BASE_URL"] = form.baseUrl;
-      break;
-    case "cursor":
-      if (form.apiKey) env["CURSOR_API_KEY"] = form.apiKey;
-      break;
-    case "grok":
-      if (form.apiKey) env["XAI_API_KEY"] = form.apiKey;
-      if (form.baseUrl) {
-        env["GROK_MODELS_BASE_URL"] = form.baseUrl;
-        env["GROK_CLI_CHAT_PROXY_BASE_URL"] = form.baseUrl;
-      }
-      break;
-    default:
-      break;
-  }
-  return JSON.stringify({ env }, null, 2);
-}
-
-/** 从 JSON 字符串解析 env 对象并回填表单字段 */
-function parseConfigJson(jsonStr: string, providerType: ProviderType): Partial<FormState> | null {
-  try {
-    const config = JSON.parse(jsonStr);
-    const env: Record<string, string> = config?.env || {};
-    switch (providerType) {
-      case "anthropic":
-        return { apiKey: env["ANTHROPIC_API_KEY"] || "", baseUrl: env["ANTHROPIC_BASE_URL"] || "" };
-      case "bedrock":
-        return { region: env["AWS_REGION"] || "", awsProfile: env["AWS_PROFILE"] || "" };
-      case "vertex":
-        return { region: env["CLOUD_ML_REGION"] || "", projectId: env["ANTHROPIC_VERTEX_PROJECT_ID"] || "" };
-      case "proxy":
-        return { apiKey: env["ANTHROPIC_API_KEY"] || "", baseUrl: env["ANTHROPIC_BASE_URL"] || "" };
-      case "open_ai":
-        return { apiKey: env["CODEX_API_KEY"] || "", baseUrl: env["OPENAI_BASE_URL"] || "" };
-      case "gemini":
-        return { apiKey: env["GEMINI_API_KEY"] || "", baseUrl: env["GEMINI_API_BASE"] || "" };
-      case "kimi":
-        return { apiKey: env["KIMI_API_KEY"] || "", baseUrl: env["KIMI_BASE_URL"] || "" };
-      case "glm":
-        return { apiKey: env["ZAI_API_KEY"] || "", baseUrl: env["ZAI_BASE_URL"] || "" };
-      case "opencode":
-        return { apiKey: env["OPENAI_API_KEY"] || "", baseUrl: env["OPENAI_BASE_URL"] || "" };
-      case "cursor":
-        return { apiKey: env["CURSOR_API_KEY"] || "" };
-      case "grok":
-        return {
-          apiKey: env["XAI_API_KEY"] || "",
-          baseUrl: env["GROK_MODELS_BASE_URL"] || env["GROK_CLI_CHAT_PROXY_BASE_URL"] || "",
-        };
-      default:
-        return null;
-    }
-  } catch {
-    return null;
-  }
-}
-
+const JsonEditor = lazyWithRetry(() => import("@/components/editor/JsonEditor"), "JsonEditor");
 /** 根据当前 Tab 推导手动创建时的默认 ProviderType */
 function defaultProviderTypeForTab(tab?: KnownCliTool): ProviderType {
   switch (tab) {
     case "codex": return "open_ai";
+    case "pi": case "omp": return "anthropic";
     case "gemini": return "gemini";
     case "kimi": return "kimi";
     case "glm": return "glm";
@@ -163,15 +48,22 @@ function defaultProviderTypeForTab(tab?: KnownCliTool): ProviderType {
     default: return "anthropic";
   }
 }
-
 interface ProviderFormPanelProps {
   editProvider?: Provider | null;
+  /**
+   * 复制目标复制走「新建保存」路径：保留被复制 provider 的字段作为初始 form 值，
+   * 但 `id` 重新生成、保存走 addProvider 分支。
+   * 与 editProvider 互斥：传入 duplicateSeed 时忽略 editProvider。
+   */
+  duplicateSeed?: Provider | null;
   preset?: ProviderPreset | null;
   activeTab?: KnownCliTool;
+  compact?: boolean;
   onBack: () => void;
+  onSaved?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
-
-export default function ProviderFormPanel({ editProvider, preset, activeTab, onBack }: ProviderFormPanelProps) {
+export default function ProviderFormPanel({ editProvider, duplicateSeed, preset, activeTab, compact, onBack, onSaved, onDirtyChange }: ProviderFormPanelProps) {
   const { t } = useTranslation(["settings", "common"]);
   const providers = useProvidersStore((s) => s.providers);
   const addProvider = useProvidersStore((s) => s.addProvider);
@@ -179,55 +71,35 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
 
   const isEditMode = !!editProvider;
   const isPresetMode = !!preset && !editProvider;
-
-  const [form, setForm] = useState<FormState>(() => {
-    if (editProvider) {
-      return {
-        name: editProvider.name,
-        providerType: editProvider.providerType,
-        apiKey: editProvider.apiKey || "",
-        baseUrl: editProvider.baseUrl || "",
-        region: editProvider.region || "",
-        projectId: editProvider.projectId || "",
-        awsProfile: editProvider.awsProfile || "",
-        configDir: editProvider.configDir || "",
-        models: (editProvider.models ?? []).map((model) => ({ ...model })),
-        defaultModelIndex: (editProvider.models ?? []).findIndex(
-          (model) => model.id === editProvider.defaultModelId,
-        ) >= 0
-          ? (editProvider.models ?? []).findIndex((model) => model.id === editProvider.defaultModelId)
-          : (editProvider.models?.length ? 0 : null),
-      };
-    }
-    if (preset) {
-      return {
-        ...emptyForm,
-        name: t(preset.nameKey as any),
-        providerType: preset.providerType,
-        baseUrl: preset.defaults.baseUrl || "",
-        region: preset.defaults.region || "",
-        projectId: preset.defaults.projectId || "",
-        awsProfile: preset.defaults.awsProfile || "",
-      };
-    }
-    return { ...emptyForm, providerType: defaultProviderTypeForTab(activeTab) };
-  });
-
+  const initialFormRef = useRef<FormState>(createInitialForm(
+    editProvider ?? duplicateSeed,
+    preset,
+    defaultProviderTypeForTab(activeTab),
+    preset ? t(preset.nameKey as any) : "",
+  ));
+  const [form, setForm] = useState<FormState>(() => initialFormRef.current!);
   const [configDirInfo, setConfigDirInfo] = useState<ConfigDirInfo | null>(null);
   const currentMeta = useMemo(() => PROVIDER_TYPE_META[form.providerType], [form.providerType]);
-
   // config_profile JSON 编辑器状态
   const [configFileContent, setConfigFileContent] = useState("");
   const [configFileOriginal, setConfigFileOriginal] = useState("");
-  const configFileIsDirty = configFileContent !== configFileOriginal;
   const isConfigJsonFile = form.providerType === "config_profile" && isJsonFile(form.configDir);
-
   // 非 config_profile 的配置 JSON 编辑器状态
   const [configJson, setConfigJson] = useState(() =>
     form.providerType !== "config_profile" ? buildConfigJson(form) : "",
   );
   const [showSensitiveJson, setShowSensitiveJson] = useState(false);
   const isUpdatingRef = useRef(false);
+  const { configFileIsDirty, discardGuard, requestBack } = useProviderFormUnsavedChanges({
+    form,
+    initialForm: initialFormRef.current!,
+    providerType: form.providerType,
+    configJson,
+    configFileContent,
+    configFileOriginal,
+    onBack,
+    onDirtyChange,
+  });
 
   // 表单字段 → JSON 同步
   useEffect(() => {
@@ -305,8 +177,10 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
       id: model.id.trim(),
       label: model.label?.trim() || null,
       defaultEffort: model.defaultEffort ?? null,
+      ...(model.contextWindowTokens === undefined ? {} : { contextWindowTokens: model.contextWindowTokens ?? null }),
     }));
     if (models.some((model) => !model.id)) { toast.error(t("providerModelIdRequired")); return; }
+    if (models.some((model) => !isValidProviderContextWindowTokens(model.contextWindowTokens))) { toast.error(t("providerModelContextWindowInvalid")); return; }
     if (new Set(models.map((model) => model.id)).size !== models.length) {
       toast.error(t("providerModelIdsUnique"));
       return;
@@ -319,8 +193,12 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
         toast.success(t("jsonFileSaved"));
       }
 
+      // 复制种子路径永远走 add：editProvider 为空或 duplicateSeed 非空 → 一律 add。
+      const saveAsUpdate = !!editProvider && !duplicateSeed;
       const provider: Provider = {
-        id: editProvider?.id || crypto.randomUUID(),
+        // 只有 update 路径复用既有 id；add 路径（含复制种子）一律重新生成，
+        // 防御调用方忘记换 id 时把复制写成覆盖原 Provider。
+        id: saveAsUpdate ? editProvider.id : crypto.randomUUID(),
         name: form.name.trim(),
         providerType: form.providerType,
         apiKey: form.apiKey || null,
@@ -330,12 +208,10 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
         awsProfile: form.awsProfile || null,
         configDir: form.configDir || null,
         models,
-        defaultModelId: form.defaultModelIndex === null
-          ? null
-          : models[form.defaultModelIndex]?.id ?? models[0]?.id ?? null,
+        defaultModelId: form.defaultModelIndex === null ? null : models[form.defaultModelIndex]?.id ?? models[0]?.id ?? null,
         isDefault: false,
       };
-      if (editProvider) {
+      if (saveAsUpdate) {
         const existing = providers.find((p) => p.id === editProvider.id);
         if (existing) provider.isDefault = existing.isDefault;
         await updateProvider(provider);
@@ -344,7 +220,7 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
         await addProvider(provider);
         toast.success(t("providerAdded"));
       }
-      onBack();
+      (onSaved ?? onBack)();
     } catch (e) {
       toast.error(t("operationFailed", { error: String(e) }));
     }
@@ -395,36 +271,32 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      {/* Header */}
-      <div
-        className="flex items-center gap-3 px-6 py-4 shrink-0"
-        style={{ borderBottom: "1px solid var(--app-border)" }}
-      >
+      <div className={`flex shrink-0 items-center gap-2 ${compact ? "py-2.5" : "px-6 py-2.5"}`}>
         <button
-          className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-[var(--app-hover)] transition-colors"
-          style={{ color: "var(--app-text-secondary)" }}
-          onClick={onBack}
+          type="button"
+          aria-label={t("back", { ns: "common" })}
+          className="flex size-8 items-center justify-center rounded-md text-[var(--app-text-secondary)] transition-colors hover:bg-[var(--app-hover)] hover:text-[var(--app-text-primary)]"
+          onClick={requestBack}
         >
           <ArrowLeft size={18} />
         </button>
-        <span className="text-base font-semibold" style={{ color: "var(--app-text-primary)" }}>
+        <h2 className="text-[14px] font-semibold" style={{ color: "var(--app-text-primary)" }}>
           {isEditMode ? t("editProvider") : t("addProvider")}
-        </span>
+        </h2>
       </div>
 
-      {/* Form */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-2xl mx-auto px-6 py-8">
-          {/* Avatar preview + preset hint */}
-          <div className="flex items-center gap-4 mb-8">
+        <div className={`mx-auto w-full ${compact ? "py-3" : "max-w-2xl px-6 py-5"}`}>
+          {isPresetMode && (
+            <div className="mb-5 flex items-center gap-3">
             <ProviderAvatar
               name={form.name || "?"}
               providerType={form.providerType}
               accentColor={accentColor}
-              size={64}
+              size={40}
             />
             <div>
-              <div className="text-lg font-semibold" style={{ color: "var(--app-text-primary)" }}>
+              <div className="text-[14px] font-semibold" style={{ color: "var(--app-text-primary)" }}>
                 {form.name || t("providerNamePlaceholder")}
               </div>
               {preset?.website && (
@@ -438,9 +310,10 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
                 </a>
               )}
             </div>
-          </div>
+            </div>
+          )}
 
-          <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-4">
             {/* Name */}
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-medium">{t("providerName")}</Label>
@@ -463,14 +336,11 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
             ) : (
               <div className="flex flex-col gap-1.5">
                 <Label className="text-xs font-medium">{t("providerType")}</Label>
-                <select
+                <ProviderTypeSelect
                   value={form.providerType}
-                  onChange={(e) => handleTypeChange(e.target.value as ProviderType)}
-                  className="h-10 px-3 rounded-md text-sm outline-none"
-                  style={{ border: "1px solid var(--app-border)", background: "var(--app-content)", color: "var(--app-text-primary)" }}
-                >
-                  <ProviderTypeOptions activeTab={activeTab} />
-                </select>
+                  onChange={handleTypeChange}
+                  activeTab={activeTab}
+                />
               </div>
             )}
 
@@ -563,7 +433,7 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
                 {form.configDir && configDirInfo && (
                   <div
                     className="flex flex-col gap-2 p-3 rounded-lg text-xs"
-                    style={{ background: "var(--app-content)", border: "1px solid var(--app-border)" }}
+                    style={{ background: "var(--app-panel-bg)", border: "1px solid var(--app-border)" }}
                   >
                     {configDirInfo.files.map((f) => (
                       <div key={f} className="flex items-center gap-2" style={{ color: "var(--app-text-secondary)" }}>
@@ -623,7 +493,7 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
                       </div>
                     </div>
                     {showSensitiveJson && (
-                      <Suspense fallback={<div className="h-48 rounded-md border animate-pulse" style={{ background: "var(--app-content)" }} />}>
+                      <Suspense fallback={<div className="h-48 rounded-md border animate-pulse" style={{ background: "var(--app-panel-bg)" }} />}>
                         <JsonEditor
                           value={configFileContent}
                           onChange={setConfigFileContent}
@@ -672,7 +542,7 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
                   </div>
                 </div>
                 {showSensitiveJson && (
-                  <Suspense fallback={<div className="h-36 rounded-md border animate-pulse" style={{ background: "var(--app-content)" }} />}>
+                  <Suspense fallback={<div className="h-36 rounded-md border animate-pulse" style={{ background: "var(--app-panel-bg)" }} />}>
                     <JsonEditor
                       value={configJson}
                       onChange={handleConfigJsonChange}
@@ -685,8 +555,8 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
           </div>
 
           {/* Actions */}
-          <div className="flex justify-end gap-3 mt-8 pt-6" style={{ borderTop: "1px solid var(--app-border)" }}>
-            <Button variant="secondary" size="default" onClick={onBack}>
+          <div className="mt-6 flex justify-end gap-3 pt-4" style={{ borderTop: "1px solid var(--app-border)" }}>
+            <Button variant="secondary" size="default" onClick={requestBack}>
               {t("common:cancel")}
             </Button>
             <Button size="default" onClick={handleSave}>
@@ -695,6 +565,11 @@ export default function ProviderFormPanel({ editProvider, preset, activeTab, onB
           </div>
         </div>
       </div>
+      <UnsavedChangesDialog
+        open={discardGuard.confirmOpen}
+        onCancel={discardGuard.cancel}
+        onDiscard={discardGuard.discard}
+      />
     </div>
   );
 }

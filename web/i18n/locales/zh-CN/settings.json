@@ -2,6 +2,7 @@
   "title": "设置",
   "panelDescription": "管理 CC-Panes 的应用偏好",
   "navigation": "设置导航",
+  "paneNavigation": "当前页面分类",
   "searchLabel": "搜索设置",
   "searchPlaceholder": "搜索字体、通知、快捷键…",
   "clearSearch": "清除搜索",
@@ -15,31 +16,54 @@
   },
   "searchKeywords": {
     "general": "启动 托盘 语言 历史 数据目录 搜索范围 版本更新提示 功能提示",
+    "theme": "主题 风格 皮肤 深色 浅色 系统 外观 配色",
+    "themeShape": "形态 圆角 直角 边界 分隔线 玻璃 磨砂 壁纸 柔和 层板 面板 碳纹 Soft Slab Sharp Glass Panel Carbon",
     "wallpaper": "图片 视频 背景 音乐 透明度 模糊",
     "font": "字体 字号 font family 中文 CJK",
     "shortcuts": "快捷键 热键 键盘 绑定",
+    "usageStats": "用量 趋势 token 字符 缓存 Claude Codex 统计",
     "setupGuide": "新手 入门 引导 工作空间 项目 多开 派工 skill 完成度",
     "modules": "模块 入口 左栏 右坞 隐藏 命令面板",
     "quickCommands": "快捷命令 命令库 prompt 终端 项目 全局 执行",
-    "provider": "Provider 供应商 API Key 模型",
+    "skills": "Skills 技能 市场 安装 工作流",
+    "provider": "供应商 API Key 模型",
     "mcp": "MCP server 工具 共享",
     "proxy": "代理 HTTP SOCKS 网络",
     "webAccess": "Web 远程 局域网 Tailscale 端口",
     "notification": "通知 提醒 退出 等待输入",
+    "imBridge": "IM 推送 钉钉 企业微信 飞书 机器人 群机器人 webhook dingtalk wecom lark feishu 外推 消息",
     "screenshot": "截图 屏幕 快捷键 保留",
-    "voice": "语音 录音 转写 麦克风",
+    "voice": "语音 录音 转写 麦克风 whisper 自定义",
     "ccchan": "cc酱 宠物 伙伴 浮窗",
     "experimental": "实验 预览 测试 beta feature flag",
     "about": "版本 更新 日志 卸载 清理"
   },
   "groups": {
-    "guide": "开始",
-    "appearance": "外观与交互",
-    "ai": "AI 与启动",
-    "system": "系统",
-    "companion": "伙伴",
-    "experimental": "实验",
-    "about": "关于"
+    "application": "应用",
+    "services": "服务"
+  },
+  "pages": {
+    "general": {
+      "title": "常规与外观"
+    },
+    "terminal": {
+      "title": "终端与快捷键"
+    },
+    "aiTools": {
+      "title": "工具"
+    },
+    "system": {
+      "title": "系统与连接"
+    },
+    "advanced": {
+      "title": "高级"
+    },
+    "usageStats": {
+      "title": "使用统计"
+    },
+    "about": {
+      "title": "关于"
+    }
   },
   "setupGuide": {
     "title": "上手清单",
@@ -68,12 +92,74 @@
     }
   },
   "general": "通用",
+  "usageStats": {
+    "title": "使用统计",
+    "description": "查看各工作空间的 Token 和字符输入用量。"
+  },
+  "theme": {
+    "title": "主题",
+    "shapeTabTitle": "形态",
+    "styleTitle": "配色与形态",
+    "styleDescription": "分别选择界面配色和结构形态。两项可以自由组合，修改后立即生效并自动保存。",
+    "openMenu": "选择配色主题",
+    "colorTitle": "配色主题",
+    "colorDescription": "控制应用的背景、文字、强调色和状态色。",
+    "shapeTitle": "界面形态",
+    "shapeDescription": "调整界面的边角、分隔线和表面材质，不改变当前配色。",
+    "shapeScopeNote": "形态不会改变配色主题、终端主题、字体、字号或窗格布局。",
+    "wallpaperHint": "开启壁纸后效果更明显；未开启时继续使用当前主题背景。",
+    "restoreDefault": "恢复默认形态",
+    "restoredDefault": "已恢复为柔和 Soft",
+    "blurFallback": "当前环境不支持背景模糊，已保留半透明层次。",
+    "defaultBadge": "默认",
+    "wallpaperBadge": "适合壁纸",
+    "groups": {
+      "dark": "深色",
+      "light": "浅色",
+      "system": "系统"
+    },
+    "followSystem": "跟随系统",
+    "presets": {
+      "deepInk": "午夜蓝",
+      "cyberPurple": "霓虹紫",
+      "amberGold": "熔金黑",
+      "classicWhite": "雪原白",
+      "warmGray": "暖雾灰",
+      "skyBlue": "晴空蓝"
+    },
+    "shapes": {
+      "soft": {
+        "name": "柔和 Soft",
+        "description": "保留 CC-Panes 当前的圆角与轻边界，升级后外观不变。"
+      },
+      "slab": {
+        "name": "层板 Slab",
+        "description": "缩小圆角，用轻微的上下沿明暗区分相邻面板。"
+      },
+      "sharp": {
+        "name": "直角 Sharp",
+        "description": "取消容器圆角，让标签、侧栏和面板贴齐网格。"
+      },
+      "glass": {
+        "name": "玻璃 Glass",
+        "description": "标题栏、侧栏和浮层采用半透明磨砂；终端与输入框保持实底。"
+      },
+      "panel": {
+        "name": "面板 Panel",
+        "description": "使用直角和更清晰的分隔线，强化多窗格与工具区域的边界。"
+      },
+      "carbon": {
+        "name": "碳纹 Carbon",
+        "description": "在半透明表面叠加低对比几何纹理，同时保持终端内容清晰。"
+      }
+    }
+  },
   "notification": "通知",
   "proxy": "代理",
   "terminal": "终端",
   "voice": "语音输入",
   "shortcuts": "快捷键",
-  "provider": "Provider",
+  "provider": "供应商",
   "cliLaunchers": "CLI",
   "about": "关于",
   "ccchanTitle": "cc酱",
@@ -108,6 +194,7 @@
     "orchestrator": {
       "title": "MCP 编排服务监听",
       "description": "CC-Panes 内置 orchestrator（供 CLI 的 ccpanes MCP 工具回连）。修改后重启应用生效。",
+      "bindMode": "监听范围",
       "bindModes": {
         "auto": {
           "label": "自动（推荐）",
@@ -162,6 +249,40 @@
   },
   "ccchanDescription": "桌面浮窗、chat 引擎和角色设置。",
   "notificationDescription": "窗口失焦时通过系统桌面通知提醒关键事件",
+  "imBridge": "IM 推送",
+  "imBridgeDescription": "把会话事件推送到钉钉 / 企业微信 / 飞书群机器人",
+  "imBridgeTitle": "IM 推送设置",
+  "enableImBridge": "启用 IM 推送",
+  "imPushWhenFocused": "窗口聚焦时也推送",
+  "imPushWhenFocusedDesc": "关闭后仅在窗口失焦时外推。IM 推送在你不在电脑前时最有价值，建议保持开启",
+  "imPlainStorageHint": "凭证以明文保存在本地 config.toml（与 Provider API Key 同级），请勿在共享机器上填写",
+  "imChannels": "推送渠道",
+  "imAddChannel": "添加渠道",
+  "imNoChannels": "尚未配置渠道。添加钉钉 / 企业微信 / 飞书群机器人的 Webhook 即可接收事件推送。",
+  "imChannelEnabled": "启用",
+  "imChannelName": "名称",
+  "imChannelType": "类型",
+  "imChannelUrl": "Webhook 地址",
+  "imChannelSecret": "加签 Secret",
+  "imChannelSecretHint": "钉钉「加签」/ 飞书「签名校验」的 secret，未开启安全设置可留空",
+  "imChannelToken": "Token",
+  "imChannelChatId": "Chat ID",
+  "imChannelEvents": "推送事件",
+  "imChannelEventsHint": "全部不勾选 = 推送所有事件",
+  "imEventTurnEnd": "任务完成",
+  "imEventWaitingInput": "等待输入",
+  "imEventError": "出错",
+  "imEventSessionExited": "会话退出",
+  "imTestChannel": "发送测试",
+  "imTestSuccess": "测试消息已发送",
+  "imTestFailed": "测试失败: {{error}}",
+  "imRemoveChannel": "删除",
+  "imTypeDingtalk": "钉钉",
+  "imTypeWecom": "企业微信",
+  "imTypeLark": "飞书",
+  "imTypeSlack": "Slack",
+  "imTypeTelegram": "Telegram",
+  "imTypeWebhook": "通用 Webhook",
   "saved": "设置已保存",
   "resetDone": "已恢复默认设置（需点击保存生效）",
   "autoSaved": "已自动保存 {{time}}",
@@ -182,7 +303,7 @@
   "zhCN": "简体中文",
   "en": "English",
   "dataDir": "数据目录",
-  "dataDirDesc": "数据库、Provider 配置和工作空间的存储位置",
+  "dataDirDesc": "数据库、供应商配置和工作空间的存储位置",
   "migrating": "迁移中...",
   "dataSize": "数据大小: {{size}}",
   "resetDataDir": "恢复默认位置",
@@ -229,10 +350,18 @@
   "terminalThemeLight": "浅色终端",
   "scrollback": "回滚行数",
   "rendererMode": "渲染器",
-  "rendererAuto": "自动（Windows 用 DOM）",
+  "rendererAuto": "自动（优先 WebGL，失败回退 DOM）",
   "rendererWebgl": "尝试 WebGL",
   "rendererDom": "DOM 降级",
-  "rendererHint": "自动模式在 Windows 上默认使用 DOM（WebGL 存在中文字形花屏问题），其他 Chromium 宿主优先 WebGL；显式选择 WebGL 仍会尝试启用。",
+  "rendererHint": "自动模式优先使用 WebGL；如果 GPU、WebView 或字形图集异常，会自动回退 DOM。需要壁纸透明时仍使用 DOM。",
+  "pathLinksEnabled": "终端文件路径链接",
+  "pathLinksEnabledHint": "将终端输出中的文件和目录路径显示为可点击链接，点击后选择打开方式。",
+  "showContextUsage": "显示上下文使用量",
+  "showContextUsageHint": "在全局和每个终端的状态栏中显示上下文使用量指示器。",
+  "showStatusBar": "显示终端状态栏",
+  "showStatusBarHint": "在每个终端下方显示 CLI、模型、上下文用量、任务队列和项目路径。关闭后整条不渲染，把空间留给终端。",
+  "taskQueueEnabled": "任务队列",
+  "taskQueueEnabledHint": "在每个 CLI 状态栏中显示持久任务队列。关闭后停止自动派发并隐藏入口，但不会删除已排队任务。",
   "shellAutoDetect": "留空则自动检测",
   "voiceTitle": "语音输入",
   "voiceDesc": "每个终端窗格可录音，识别完成后把文字写入对应终端，不自动提交。",
@@ -260,6 +389,12 @@
   "voiceEnableItn": "启用 ITN（数字、日期等格式规整）",
   "voiceLimitHint": "当前使用 Qwen-ASR OpenAI 兼容同步接口，适合短语音；后端会拒绝超过 10MB 的音频。",
   "voiceMimoHint": "小米 MiMo 使用开放平台音频理解接口，录音会在本地转成 WAV 后以 Base64 发送；建议使用 mimo-v2.5 或 mimo-v2-omni。",
+  "voiceProviderCustom": "自定义（OpenAI 兼容）",
+  "voiceCustomApiKey": "API Key（本地服务可留空）",
+  "voiceCustomBaseUrl": "Base URL",
+  "voiceCustomPreferWav": "录音先转 WAV 再发送",
+  "voiceCustomPreferWavDesc": "目标服务不支持 WebM 时开启，例如 whisper.cpp server。",
+  "voiceCustomHint": "标准 /v1/audio/transcriptions multipart 接口，兼容 whisper.cpp server、faster-whisper、Groq、OpenAI 等；API Key 留空表示无鉴权的本地服务。语种支持以目标服务为准。",
   "shortcutsTitle": "快捷键设置",
   "shortcutsHint": "点击快捷键后按下新组合键进行修改，按 Esc 取消",
   "pressNewKey": "按下新快捷键...",
@@ -282,13 +417,13 @@
   "notifyOnExit": "任务退出时通知",
   "notifyOnWaitingInput": "等待输入时通知",
   "notifyOnlyUnfocused": "仅窗口失焦时通知",
-  "providerTitle": "Provider 管理",
-  "providerDesc": "管理 AI Provider 配置。为工作空间绑定 Provider 后，打开终端时会注入对应环境变量。",
-  "noProviders": "暂无 Provider，点击下方按钮添加",
+  "providerTitle": "供应商管理",
+  "providerDesc": "管理 AI 供应商配置。为工作空间绑定供应商后，打开终端时会注入对应环境变量。",
+  "noProviders": "暂无供应商，点击下方按钮添加",
   "systemProviderName": "系统环境变量",
-  "systemProviderDesc": "不注入 provider 环境变量，跟随系统当前配置（如 cc-switch）",
-  "addProvider": "新增 Provider",
-  "editProvider": "编辑 Provider",
+  "systemProviderDesc": "不注入供应商环境变量，跟随系统当前配置（如 cc-switch）",
+  "addProvider": "新增供应商",
+  "editProvider": "编辑供应商",
   "providerName": "名称",
   "providerNamePlaceholder": "例如：我的 Anthropic",
   "providerType": "类型",
@@ -297,16 +432,40 @@
   "region": "Region",
   "awsProfile": "AWS Profile（可选）",
   "vertexProjectId": "Vertex Project ID",
-  "providerUpdated": "Provider 已更新",
-  "providerAdded": "Provider 已添加",
+  "providerUpdated": "供应商已更新",
+  "providerAdded": "供应商已添加",
   "providerModels": "模型",
-  "providerModelsHint": "配置此 Provider 可用的模型，并指定启动时默认使用的一个模型。",
+  "providerModelsHint": "配置此供应商可用的模型，并指定启动时默认使用的一个模型。",
   "addProviderModel": "新增模型",
   "noProviderModels": "尚未配置模型，将继续使用 CLI 自身默认模型",
   "providerModelId": "模型 ID",
   "providerModelIdPlaceholder": "例如 claude-sonnet-4-5",
   "providerModelLabel": "显示名称（可选）",
   "providerModelLabelPlaceholder": "例如 Sonnet 4.5",
+  "providerModelContextWindow": "上下文窗口（tokens）",
+  "providerModelContextWindowPlaceholder": "例如 200000",
+  "providerModelContextWindowHint": "范围 1,000-10,000,000；不确定时留空",
+  "providerModelContextWindowInvalid": "上下文窗口必须是 1,000 到 10,000,000 之间的整数",
+  "providerModelContextWindowPreset": "常用容量",
+  "providerModelContextWindowUnknown": "未知 / 不配置",
+  "providerModelContextWindowCustom": "自定义（{{tokens}}）",
+  "providerModelContextWindowCustomPlaceholder": "手动输入",
+  "providerModelContextWindowCustomHint": "自定义值；范围 1,000-10,000,000",
+  "providerContextWindow": {
+    "4k": "4K（极小）",
+    "8k": "8K",
+    "16k": "16K",
+    "32k": "32K",
+    "64k": "64K",
+    "128k": "128K（Kimi K2 等）",
+    "200k": "200K（Claude / GPT / Gemini 默认）",
+    "256k": "256K（Grok 4 / Qwen3 Max）",
+    "400k": "400K（GPT-5 默认）",
+    "500k": "500K（Mistral / Grok）",
+    "1m": "1M（Claude 4.5 扩展 / Gemini / GPT-4.1）",
+    "2m": "2M（Gemini 2.5 Pro 长上下文）",
+    "10m": "10M（Llama 4 Scout）"
+  },
   "providerModelDefaultEffort": "默认推理强度",
   "providerModelCliDefaultEffort": "使用 CLI 默认",
   "providerEffortLevel": {
@@ -320,8 +479,8 @@
   "setDefaultProviderModel": "设为默认模型",
   "removeProviderModel": "移除模型",
   "providerModelIdRequired": "模型 ID 不能为空",
-  "providerModelIdsUnique": "同一个 Provider 中的模型 ID 不能重复",
-  "providerDeleted": "Provider 已删除",
+  "providerModelIdsUnique": "同一个供应商中的模型 ID 不能重复",
+  "providerDeleted": "供应商已删除",
   "setAsDefault": "已设为默认",
   "aboutTitle": "关于",
   "appName": "应用名称",
@@ -362,23 +521,28 @@
     "shortcutSettings": "设置 → 快捷键",
     "commandPalette": {
       "title": "用命令面板快速直达",
-      "body": "快速查找命令、工作空间和布局，不必离开键盘。",
+      "body": "命令、工作空间、布局，一个输入框全能到。手不离键盘，敲几个字母直达。",
       "bodyUnbound": "去设置绑定命令面板快捷键，然后快速查找命令、工作空间和布局。"
     },
     "layoutSwitcher": {
       "title": "随时切换工作布局",
-      "body": "打开紧凑布局选择器，在不同任务视图之间快速切换。",
+      "body": "每类任务一套分屏布局，切换不用重新摆窗口。打开选择器，一下换整个工作面。",
       "bodyUnbound": "去设置绑定布局选择器快捷键，在不同任务视图之间快速切换。"
     },
     "miniMode": {
       "title": "把窗口收成迷你终端",
-      "body": "需要专注一段输出时，切到迷你模式减少其他界面占用。",
+      "body": "盯长输出不需要整个工作台。收成一块轻量终端浮在桌面上，再按一次回到完整布局。",
       "bodyUnbound": "去设置绑定迷你模式快捷键，需要时把窗口收成轻量终端。"
     },
     "launcher": {
       "title": "从统一启动器新建标签",
-      "body": "在一个入口选择项目、CLI、运行环境和启动参数。",
+      "body": "项目、CLI、运行环境、启动参数，一个入口配齐。新建标签从这里开始。",
       "bodyUnbound": "去设置绑定新建标签快捷键，从统一启动器选择项目、CLI 和环境。"
+    },
+    "interfaceShapes": {
+      "title": "试试界面形态",
+      "body": "配色不动，只换边角、分隔线与表面材质——同一主题六种性格。去主题设置里试一轮。",
+      "action": "打开主题设置"
     },
     "dispatchOrchestration": {
       "title": "让一个 AI 指挥另一批 AI",
@@ -394,11 +558,11 @@
     },
     "skills": {
       "title": "常用玩法已经预置进 AI 的脑子",
-      "body": "并行派工、Plan 交接、同行评审、收尾检查——这些流程已写成 skill，随 CC-Panes 装进各 CLI。直接用大白话说就会触发；想看完整清单，在会话里敲 `/`（Codex 用 `ccpanes-` 前缀），或去资源中心 → Skills 翻「内置 CC-Panes Skills」那一段。"
+      "body": "常用流程已写成 skill 预装进各 CLI，大白话直接触发。想看清单：会话里敲 /（Codex 用 ccpanes- 前缀），或设置 → 工具 → Skills。"
     },
     "rightDock": {
       "title": "右侧坞：一边跑一边盯",
-      "body": "标题栏最右、齿轮左边那个面板按钮打开右侧坞：AI 改了哪些文件、Git 变更、AI 面板、会话历史都收在这儿，和左侧栏可以同时开着。它没有快捷键，每次重启也默认收起。"
+      "body": "AI 改了什么、Git 动了什么，一边跑一边盯。标题栏最右的面板按钮打开，右坞与侧栏可同开。"
     },
     "browserTab": {
       "title": "浏览器是 AI 的手，不是你的手",
@@ -508,6 +672,7 @@
   "wallpaperTerminalOpacityHint": "终端自己那层底色的浓度。调低壁纸更清楚，0% = 字直接浮在壁纸上。",
   "wallpaperGlassBlur": "面板玻璃模糊",
   "wallpaperGlassBlurHint": "面板叠在壁纸上的磨砂强度，与上面的「模糊」是两层。调大会把视频糊没，默认 0。",
+  "wallpaperPreview": "预览",
   "wallpaperPickVideo": "选择视频…",
   "wallpaperVideoFilter": "视频",
   "wallpaperVideoAutoplay": "自动播放视频",
@@ -548,6 +713,8 @@
   "presetCategoryOpenAI": "OpenAI 兼容",
   "tabClaude": "Claude",
   "tabCodex": "Codex",
+  "tabPi": "Pi",
+  "tabOmp": "Oh My Pi",
   "tabGemini": "Gemini",
   "tabKimi": "Kimi",
   "tabGlm": "GLM",
@@ -556,6 +723,7 @@
   "tabGrok": "Grok",
   "cliInstalled": "已安装",
   "cliNotInstalled": "未安装",
+  "cliToolSelect": "选择 CLI",
   "cliLaunchersTitle": "CLI 启动命令",
   "cliLaunchersDesc": "为每个 CLI 工具指定本机启动命令。留空时使用默认命令和 PATH 检测结果；此设置只影响新启动的本机会话。",
   "cliLauncherCommand": "启动命令",
@@ -565,6 +733,7 @@
   "cliLauncherTestFailed": "命令测试失败: {{error}}",
   "cliLauncherOverrideActive": "当前将使用 {{command}} 启动",
   "cliLauncherDefaultActive": "当前使用默认命令 {{command}}",
+  "cliLauncherEmpty": "未检测到可配置的 CLI",
   "testing": "测试中...",
   "presetAnthropicName": "Anthropic",
   "presetAnthropicDesc": "Anthropic 官方 API",
@@ -609,12 +778,12 @@
   "getApiKey": "获取 API Key",
   "selectPresetOrCustom": "选择预设或自定义配置",
   "orCustom": "或者",
-  "emptyTitle": "没有 API Provider",
-  "emptyDesc": "添加 Provider 来连接 Claude Code、Codex 等 AI 工具",
+  "emptyTitle": "没有 API 供应商",
+  "emptyDesc": "添加供应商来连接 Claude Code、Codex 等 AI 工具",
   "resourceHub": "资源中心",
   "skills": "Skills",
   "launchProfilesTab": "运行配置",
-  "providerCredentialsTab": "Provider 凭证",
+  "providerCredentialsTab": "供应商凭证",
   "providerLaunchHint": "这里只管理凭证。要用某个凭证启动会话，请按 {{shortcut}} 打开启动器。",
   "systemEnvDetected": "已检测到：{{keys}}",
   "systemEnvNone": "未检测到任何 Anthropic 环境变量或 cc-switch 配置",

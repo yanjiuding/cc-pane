@@ -3,7 +3,10 @@ use crate::models::{
     UsageStatsDelta, UsageTotals, WslDistro, WslDistroState,
 };
 use crate::repository::UsageStatsRepository;
-use crate::services::{claude_session_service, codex_session_service, LaunchHistoryService};
+use crate::services::{
+    claude_session_service, codex_session_service, external_usage_session_service,
+    pi_session_service, LaunchHistoryService, ProviderService,
+};
 use crate::utils::{error::AppError, AppResult};
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration as ChronoDuration, Local};
@@ -21,12 +24,18 @@ const USAGE_SCAN_INTERVAL_SECS: u64 = 300;
 const WSL_DISCOVERY_REFRESH_TICKS: u32 = 10;
 /// 统计算法版本。变更（如 Claude message.id 去重）时 +1：
 /// 启动检测到版本不一致会清空 scan_state 强制全量重扫，历史聚合行被 REPLACE 重算。
-const USAGE_SCAN_ALGO_VERSION: u64 = 2;
+const USAGE_SCAN_ALGO_VERSION: u64 = 4;
 /// 版本号伪装成一条 scan_state 记录存储（jsonl_path 用 sentinel，不会与真实路径冲突）
 const USAGE_SCAN_ALGO_VERSION_KEY: &str = "_algo_version";
 const CONTEXT_USAGE_PARSER_VERSION: &str = "context-v1";
 const CODEX_CONTEXT_BASELINE: u64 = 12_000;
 const MAX_CONTEXT_SCAN_FILES: usize = 20_000;
+/// 兜底上下文窗口大小。Provider DB 三层 lookup 全 miss 时返回这个值，让状态栏
+/// `Ctx:` 段显示有效数字而非 `-%` / WINDOW_UNKNOWN。1M 贴近现代大模型上限
+/// （Sonnet-4 / Opus-4.5 都是 1M），避免错把真实 1M 模型显示成「200k 半满」。
+/// 仅对 claude 生效；codex 仍走 WINDOW_UNKNOWN 因为 `effective = window - 12_000`
+/// 没有真实 window 不能硬编。
+pub const DEFAULT_CLAUDE_CONTEXT_TOKENS: u64 = 1_000_000;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct UsageKey {
@@ -40,6 +49,15 @@ struct ScanRoot {
     cli: &'static str,
     path: PathBuf,
     origin: ScanOrigin,
+    source: UsageScanSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageScanSource {
+    Jsonl,
+    Gemini,
+    OpenCode,
+    GrokBuild,
 }
 
 struct ContextRequest {
@@ -53,7 +71,39 @@ struct ContextRequest {
 struct ContextObservation {
     used_tokens: u64,
     window_tokens: Option<u64>,
+    window_diagnostic: Option<String>,
     model: Option<String>,
+}
+
+/// `provider_window_for_request` 的解析结果。`ProviderModel` 命中 Provider DB
+/// 时返回，window_source 标 `"provider-model"`；`DefaultFallback` 表示三层全
+/// miss 走兜底常量，window_source 标 `"default-fallback:1m"`（或未来其他值）。
+/// 区分这两个来源让诊断/排障仍能看出「用户没配」与「配了命中」的差别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowResolution {
+    ProviderModel(u64),
+    DefaultFallback(u64),
+}
+
+impl WindowResolution {
+    fn tokens(self) -> u64 {
+        match self {
+            WindowResolution::ProviderModel(value) | WindowResolution::DefaultFallback(value) => {
+                value
+            }
+        }
+    }
+
+    fn source_label(self) -> &'static str {
+        match self {
+            WindowResolution::ProviderModel(_) => "provider-model",
+            // 与 `DEFAULT_CLAUDE_CONTEXT_TOKENS` 保持一致；常量改值时这里同步。
+            WindowResolution::DefaultFallback(value) if value == DEFAULT_CLAUDE_CONTEXT_TOKENS => {
+                "default-fallback:1m"
+            }
+            WindowResolution::DefaultFallback(_) => "default-fallback",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +126,7 @@ enum ScanOrigin {
 pub struct UsageStatsService {
     repo: Arc<UsageStatsRepository>,
     launch_history: Arc<LaunchHistoryService>,
+    provider_service: Option<Arc<ProviderService>>,
     pending_inputs: Mutex<HashMap<UsageKey, u64>>,
     wsl_distros: Mutex<Vec<WslDistro>>,
     background_started: AtomicBool,
@@ -84,20 +135,63 @@ pub struct UsageStatsService {
     context_reads: Mutex<HashSet<String>>,
     /// 供 WSL 扫描开关读取；None（测试等场景）视为未禁用
     settings: Option<Arc<crate::services::SettingsService>>,
+    native_scan_home: Option<PathBuf>,
+    allow_wsl_scan: bool,
+    use_scan_environment_overrides: bool,
 }
 
 impl UsageStatsService {
     pub fn new(repo: Arc<UsageStatsRepository>, launch_history: Arc<LaunchHistoryService>) -> Self {
+        Self::new_internal(
+            repo,
+            launch_history,
+            None,
+            None,
+            dirs::home_dir(),
+            true,
+            true,
+        )
+    }
+
+    pub fn new_with_provider(
+        repo: Arc<UsageStatsRepository>,
+        launch_history: Arc<LaunchHistoryService>,
+        provider_service: Arc<ProviderService>,
+    ) -> Self {
+        Self::new_internal(
+            repo,
+            launch_history,
+            Some(provider_service),
+            None,
+            dirs::home_dir(),
+            true,
+            true,
+        )
+    }
+
+    fn new_internal(
+        repo: Arc<UsageStatsRepository>,
+        launch_history: Arc<LaunchHistoryService>,
+        provider_service: Option<Arc<ProviderService>>,
+        settings: Option<Arc<crate::services::SettingsService>>,
+        native_scan_home: Option<PathBuf>,
+        allow_wsl_scan: bool,
+        use_scan_environment_overrides: bool,
+    ) -> Self {
         Self {
             repo,
             launch_history,
+            provider_service,
             pending_inputs: Mutex::new(HashMap::new()),
             wsl_distros: Mutex::new(Vec::new()),
             background_started: AtomicBool::new(false),
             scan_running: AtomicBool::new(false),
             context_file_cache: Mutex::new(HashMap::new()),
             context_reads: Mutex::new(HashSet::new()),
-            settings: None,
+            settings,
+            native_scan_home,
+            allow_wsl_scan,
+            use_scan_environment_overrides,
         }
     }
 
@@ -106,10 +200,50 @@ impl UsageStatsService {
         launch_history: Arc<LaunchHistoryService>,
         settings: Arc<crate::services::SettingsService>,
     ) -> Self {
-        Self {
-            settings: Some(settings),
-            ..Self::new(repo, launch_history)
-        }
+        Self::new_internal(
+            repo,
+            launch_history,
+            None,
+            Some(settings),
+            dirs::home_dir(),
+            true,
+            true,
+        )
+    }
+
+    pub fn new_with_provider_and_settings(
+        repo: Arc<UsageStatsRepository>,
+        launch_history: Arc<LaunchHistoryService>,
+        provider_service: Arc<ProviderService>,
+        settings: Arc<crate::services::SettingsService>,
+    ) -> Self {
+        Self::new_internal(
+            repo,
+            launch_history,
+            Some(provider_service),
+            Some(settings),
+            dirs::home_dir(),
+            true,
+            true,
+        )
+    }
+
+    /// Build a deterministic scanner that never reads the process user's real
+    /// CLI caches or discovers WSL distributions.
+    pub fn new_with_isolated_scan_home(
+        repo: Arc<UsageStatsRepository>,
+        launch_history: Arc<LaunchHistoryService>,
+        native_scan_home: PathBuf,
+    ) -> Self {
+        Self::new_internal(
+            repo,
+            launch_history,
+            None,
+            None,
+            Some(native_scan_home),
+            false,
+            false,
+        )
     }
 
     /// WSL 扫描是否被设置禁用
@@ -122,7 +256,9 @@ impl UsageStatsService {
     /// WSL 扫描门控：设置未禁用 且 WSL VM 本来就在运行。
     /// 探测零副作用（只查 vmmem 进程），保证"单纯启动 app 绝不唤醒 WSL"。
     fn wsl_scan_allowed(&self) -> bool {
-        !self.wsl_scan_disabled() && crate::services::wsl_discovery_service::is_wsl_vm_running()
+        self.allow_wsl_scan
+            && !self.wsl_scan_disabled()
+            && crate::services::wsl_discovery_service::is_wsl_vm_running()
     }
 
     pub fn start_background_tasks(self: &Arc<Self>) {
@@ -384,7 +520,7 @@ impl UsageStatsService {
             }
         };
         let cli = record.cli_tool.trim().to_ascii_lowercase();
-        if !matches!(cli.as_str(), "claude" | "codex")
+        if !matches!(cli.as_str(), "claude" | "codex" | "pi" | "omp")
             || record.runtime_kind.eq_ignore_ascii_case("ssh")
         {
             return Err(Box::new(ContextUsageSnapshot::error(
@@ -460,7 +596,11 @@ impl UsageStatsService {
                 && entry.file_len == file_len
                 && entry.modified_at_ms == modified_at_ms
         }) {
-            return context_observation_snapshot(request, entry.observation.as_ref(), observed_at);
+            return self.context_observation_snapshot(
+                request,
+                entry.observation.as_ref(),
+                observed_at,
+            );
         }
         let from_offset = cached
             .as_ref()
@@ -473,39 +613,58 @@ impl UsageStatsService {
             })
             .map(|entry| entry.byte_offset)
             .unwrap_or(0);
-        let parsed = match request.cli.as_str() {
-            "claude" => claude_session_service::read_latest_context_usage(path, from_offset).map(
-                |(latest, offset)| {
-                    (
-                        latest.map(|value| ContextObservation {
-                            used_tokens: value
-                                .usage
-                                .token_input
-                                .saturating_add(value.usage.token_cache_read)
-                                .saturating_add(value.usage.token_cache_creation),
-                            window_tokens: Some(200_000),
-                            model: value.model,
-                        }),
-                        offset,
-                    )
-                },
-            ),
-            "codex" => codex_session_service::read_latest_context_usage(path, from_offset).map(
-                |(latest, offset)| {
-                    (
-                        latest.and_then(|value| {
-                            value.total_tokens.map(|used_tokens| ContextObservation {
-                                used_tokens,
+        let parsed =
+            match request.cli.as_str() {
+                "claude" => claude_session_service::read_latest_context_usage(path, from_offset)
+                    .map(|(latest, offset)| {
+                        (
+                            latest.map(|value| ContextObservation {
+                                used_tokens: value
+                                    .usage
+                                    .token_input
+                                    .saturating_add(value.usage.token_cache_read)
+                                    .saturating_add(value.usage.token_cache_creation),
                                 window_tokens: value.window_tokens,
+                                window_diagnostic: value.window_diagnostic,
                                 model: value.model,
-                            })
-                        }),
-                        offset,
-                    )
-                },
-            ),
-            _ => Err("unsupported CLI".to_string()),
-        };
+                            }),
+                            offset,
+                        )
+                    }),
+                "codex" => codex_session_service::read_latest_context_usage(path, from_offset).map(
+                    |(latest, offset)| {
+                        (
+                            latest.and_then(|value| {
+                                value.total_tokens.map(|used_tokens| ContextObservation {
+                                    used_tokens,
+                                    window_tokens: value.window_tokens,
+                                    window_diagnostic: value.window_diagnostic,
+                                    model: value.model,
+                                })
+                            }),
+                            offset,
+                        )
+                    },
+                ),
+                // Oh My Pi shares Pi's session JSONL format.
+                "pi" | "omp" => pi_session_service::read_latest_context_usage(path, from_offset)
+                    .map(|(latest, offset)| {
+                        (
+                            latest.map(|value| ContextObservation {
+                                used_tokens: value
+                                    .usage
+                                    .token_input
+                                    .saturating_add(value.usage.token_cache_read)
+                                    .saturating_add(value.usage.token_cache_creation),
+                                window_tokens: None,
+                                window_diagnostic: None,
+                                model: value.model,
+                            }),
+                            offset,
+                        )
+                    }),
+                _ => Err("unsupported CLI".to_string()),
+            };
         let (new_observation, byte_offset) = match parsed {
             Ok(value) => value,
             Err(error) => {
@@ -528,7 +687,7 @@ impl UsageStatsService {
                 },
             );
         }
-        context_observation_snapshot(request, observation.as_ref(), observed_at)
+        self.context_observation_snapshot(request, observation.as_ref(), observed_at)
     }
 
     fn refresh_usage_stats_from_cache_logged(&self) {
@@ -601,14 +760,28 @@ impl UsageStatsService {
         // 扫描前实时复核：discovery 缓存最长 50 分钟，期间 WSL 可能已被用户关掉；
         // 若仍按缓存访问 \\wsl$ 会把已停止的 distro 重新唤醒（issue #37 的冷唤醒源）。
         let wsl_vm_running = self.wsl_scan_allowed();
-        for root in collect_scan_roots(&wsl_distros, wsl_vm_running) {
+        for root in collect_scan_roots_from_home(
+            self.native_scan_home.as_deref(),
+            &wsl_distros,
+            wsl_vm_running,
+            self.use_scan_environment_overrides,
+        ) {
             self.scan_root(&root);
         }
         Ok(())
     }
 
     fn scan_root(&self, root: &ScanRoot) {
-        let paths = collect_jsonl_files(&root.path);
+        let paths = match root.source {
+            UsageScanSource::Jsonl => collect_jsonl_files(&root.path),
+            UsageScanSource::Gemini => {
+                external_usage_session_service::collect_gemini_session_files(&root.path)
+            }
+            UsageScanSource::OpenCode => vec![root.path.clone()],
+            UsageScanSource::GrokBuild => {
+                external_usage_session_service::collect_grok_usage_files(&root.path)
+            }
+        };
         info!(
             cli = root.cli,
             origin = ?root.origin,
@@ -617,7 +790,10 @@ impl UsageStatsService {
             "Scanning usage stats root"
         );
         for path in paths {
-            if let Err(error) = self.scan_file(root.cli, &path) {
+            if !path.is_file() {
+                continue;
+            }
+            if let Err(error) = self.scan_file(root.cli, root.source, &path) {
                 warn!(
                     cli = root.cli,
                     origin = ?root.origin,
@@ -629,7 +805,7 @@ impl UsageStatsService {
         }
     }
 
-    fn scan_file(&self, cli_tool: &str, path: &Path) -> Result<()> {
+    fn scan_file(&self, cli_tool: &str, source: UsageScanSource, path: &Path) -> Result<()> {
         let path_string = path.to_string_lossy().to_string();
         let metadata = fs::metadata(path)
             .with_context(|| format!("Failed to read usage jsonl metadata: {}", path.display()))?;
@@ -650,13 +826,30 @@ impl UsageStatsService {
 
         // 全文件重读 + REPLACE 该文件该 date 的累计行（幂等）。
         // 不再用增量 byte_offset，因为 REPLACE 语义要求 deltas 是"文件当前完整状态的聚合"。
-        let (entries, _) = match cli_tool {
-            "claude" => claude_session_service::read_session_usage(path, 0),
-            "codex" => codex_session_service::read_session_usage(path, 0),
-            _ => Ok((Vec::new(), 0)),
-        }
-        .map_err(|e| anyhow!(e))
-        .with_context(|| format!("Failed to parse usage jsonl: {}", path.display()))?;
+        let entries =
+            match source {
+                UsageScanSource::Jsonl => match cli_tool {
+                    "claude" => claude_session_service::read_session_usage(path, 0)
+                        .map(|(entries, _)| entries),
+                    "codex" => codex_session_service::read_session_usage(path, 0)
+                        .map(|(entries, _)| entries),
+                    "pi" | "omp" => {
+                        pi_session_service::read_session_usage(path, 0).map(|(entries, _)| entries)
+                    }
+                    _ => Ok(Vec::new()),
+                },
+                UsageScanSource::Gemini => {
+                    external_usage_session_service::read_gemini_session_usage(path)
+                }
+                UsageScanSource::OpenCode => {
+                    external_usage_session_service::read_opencode_session_usage(path)
+                }
+                UsageScanSource::GrokBuild => {
+                    external_usage_session_service::read_grok_session_usage(path)
+                }
+            }
+            .map_err(|e| anyhow!(e))
+            .with_context(|| format!("Failed to parse usage jsonl: {}", path.display()))?;
 
         // 先删该文件所有 date 行，再插新的 → 防止文件被截断/某 date 被删后 stale 数据残留
         self.repo
@@ -727,6 +920,7 @@ fn valid_context_session_id(value: &str) -> bool {
 fn ready_claude_snapshot(
     resume_id: &str,
     usage: UsageEntry,
+    window_tokens: u64,
     model: Option<String>,
     observed_at: i64,
 ) -> ContextUsageSnapshot {
@@ -738,11 +932,11 @@ fn ready_claude_snapshot(
         resume_id,
         used,
         used,
-        200_000,
-        200_000,
+        window_tokens,
+        window_tokens,
         model,
         "claude-jsonl",
-        "claude-default:200k",
+        "claude-jsonl",
         observed_at,
     )
 }
@@ -757,16 +951,22 @@ fn ready_codex_snapshot(
     observed_at: i64,
 ) -> ContextUsageSnapshot {
     let Some(window) = window_tokens else {
-        return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
+        return unknown_window_snapshot(
+            resume_id,
+            total_tokens.unwrap_or(0),
+            model,
+            "codex-jsonl",
+            observed_at,
+        );
     };
     let Some(raw_used) = total_tokens else {
         return ContextUsageSnapshot::error("USAGE_INVALID", observed_at);
     };
     let Some(effective_window) = window.checked_sub(CODEX_CONTEXT_BASELINE) else {
-        return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
+        return unknown_window_snapshot(resume_id, raw_used, model, "codex-jsonl", observed_at);
     };
     if effective_window == 0 {
-        return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
+        return unknown_window_snapshot(resume_id, raw_used, model, "codex-jsonl", observed_at);
     }
     let effective_used = raw_used.saturating_sub(CODEX_CONTEXT_BASELINE);
     ready_snapshot(
@@ -777,56 +977,273 @@ fn ready_codex_snapshot(
         effective_window,
         model,
         "codex-jsonl",
-        "codex-model-context-window",
+        "codex-jsonl",
         observed_at,
     )
 }
 
-fn context_observation_snapshot(
-    request: &ContextRequest,
-    observation: Option<&ContextObservation>,
+impl UsageStatsService {
+    /// Provider 解析结果。`DefaultFallback` 与 `ProviderModel` 区分开以便
+    /// `window_source` 字段精确标识走的是 Provider DB 还是兜底常量（前端诊断
+    /// 仍能区分「配了 1M」与「啥都没配默认 1M」）。
+    fn provider_window_for_request(
+        &self,
+        request: &ContextRequest,
+        observed_model: Option<&str>,
+    ) -> Option<WindowResolution> {
+        let provider_service = self.provider_service.as_ref()?;
+        let provider_id = request
+            .record
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let requested_model_id = request
+            .record
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
+        if let Some(provider) = match provider_id {
+            Some(provider_id) => provider_service.get_provider(provider_id),
+            None => provider_service.get_default_provider_for_cli(&request.cli),
+        } {
+            let model_id = requested_model_id.map(str::to_owned).or_else(|| {
+                provider
+                    .default_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            });
+            if let Some(model_id) = model_id {
+                if let Some(matched) = provider
+                    .models
+                    .into_iter()
+                    .find(|model| model.id.trim() == model_id)
+                {
+                    // 优先 context_window_tokens（数字形式，已 token 计）；
+                    // fallback context_size（字符串形式，如 "1m"/"500k"）经 parse_context_size_tokens
+                    // 反解——与 ccpanel 行为对齐。
+                    if let Some(window) = matched.context_window_tokens {
+                        return Some(WindowResolution::ProviderModel(window));
+                    }
+                    if let Some(size) = matched.context_size.as_deref() {
+                        let tokens = crate::utils::parse_context_size_tokens(size);
+                        if tokens > 0 {
+                            return Some(WindowResolution::ProviderModel(tokens));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A restored launch can have stale or incomplete provider metadata in
+        // launch_history. The CLI's observed model is authoritative for the
+        // response, so use it to find the configured context window globally.
+        if let Some(observed_model) = observed_model.map(str::trim) {
+            if !observed_model.is_empty() {
+                // 第一层：observed model 自带 `[<size>]` 后缀时（注入 `ANTHROPIC_MODEL`
+                // 拼了 `[1m]` 就会这样），直接反解拿 token 数——这与 ccpanel
+                // `parse_context_window_from_model` 同源。
+                let from_suffix = crate::utils::parse_context_window_from_model(observed_model);
+                if from_suffix > 0 {
+                    return Some(WindowResolution::ProviderModel(from_suffix));
+                }
+                // 第二层：observed model 名在所有 Provider 的 model.id 里能命中
+                // （先看 context_window_tokens，再看 context_size）。
+                if let Some(matched) = provider_service
+                    .list_providers()
+                    .into_iter()
+                    .flat_map(|provider| provider.models)
+                    .find(|model| model.id.trim().eq_ignore_ascii_case(observed_model))
+                {
+                    if let Some(window) = matched.context_window_tokens {
+                        return Some(WindowResolution::ProviderModel(window));
+                    }
+                    if let Some(size) = matched.context_size.as_deref() {
+                        let tokens = crate::utils::parse_context_size_tokens(size);
+                        if tokens > 0 {
+                            return Some(WindowResolution::ProviderModel(tokens));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 兜底：三层 lookup 全 miss 时给个保守值，让状态栏仍能显示百分比。
+        // 仅对 claude 生效（codex 需要 `effective = window - 12_000`，没有真实
+        // window 不能硬编，会走原 WINDOW_UNKNOWN 路径）。
+        if request.cli == "claude" {
+            return Some(WindowResolution::DefaultFallback(
+                DEFAULT_CLAUDE_CONTEXT_TOKENS,
+            ));
+        }
+        None
+    }
+
+    fn context_observation_snapshot(
+        &self,
+        request: &ContextRequest,
+        observation: Option<&ContextObservation>,
+        observed_at: i64,
+    ) -> ContextUsageSnapshot {
+        let Some(observation) = observation else {
+            return ContextUsageSnapshot::waiting("WAITING_FIRST_RESPONSE", observed_at);
+        };
+        match request.cli.as_str() {
+            "claude" => with_window_diagnostic(
+                if let Some(window) = observation.window_tokens {
+                    ready_snapshot(
+                        &request.resume_id,
+                        observation.used_tokens,
+                        observation.used_tokens,
+                        window,
+                        window,
+                        observation.model.clone(),
+                        "claude-jsonl",
+                        "claude-jsonl",
+                        observed_at,
+                    )
+                } else {
+                    match self.provider_window_for_request(request, observation.model.as_deref()) {
+                        Some(resolution) => {
+                            let window = resolution.tokens();
+                            ready_snapshot(
+                                &request.resume_id,
+                                observation.used_tokens,
+                                observation.used_tokens,
+                                window,
+                                window,
+                                observation.model.clone(),
+                                "claude-jsonl",
+                                resolution.source_label(),
+                                observed_at,
+                            )
+                        }
+                        None => unknown_window_snapshot(
+                            &request.resume_id,
+                            observation.used_tokens,
+                            observation.model.clone(),
+                            "claude-jsonl",
+                            observed_at,
+                        ),
+                    }
+                },
+                observation.window_diagnostic.as_deref(),
+            ),
+            "codex" => {
+                let (window, window_source) = match observation.window_tokens {
+                    Some(window) => (Some(window), "codex-jsonl"),
+                    None => match self
+                        .provider_window_for_request(request, observation.model.as_deref())
+                    {
+                        Some(resolution) => (Some(resolution.tokens()), resolution.source_label()),
+                        None => (None, "unknown"),
+                    },
+                };
+                let effective_window = window.and_then(|window| {
+                    window
+                        .checked_sub(CODEX_CONTEXT_BASELINE)
+                        .filter(|effective| *effective > 0)
+                        .map(|effective| (window, effective))
+                });
+                with_window_diagnostic(
+                    if let Some((window, effective_window)) = effective_window {
+                        ready_snapshot(
+                            &request.resume_id,
+                            observation.used_tokens,
+                            observation
+                                .used_tokens
+                                .saturating_sub(CODEX_CONTEXT_BASELINE),
+                            window,
+                            effective_window,
+                            observation.model.clone(),
+                            "codex-jsonl",
+                            window_source,
+                            observed_at,
+                        )
+                    } else {
+                        unknown_window_snapshot(
+                            &request.resume_id,
+                            observation.used_tokens,
+                            observation.model.clone(),
+                            "codex-jsonl",
+                            observed_at,
+                        )
+                    },
+                    observation.window_diagnostic.as_deref(),
+                )
+            }
+            // Oh My Pi shares Pi's session JSONL format; only the source tag differs.
+            "pi" | "omp" => {
+                let source_tag = if request.cli == "omp" {
+                    "omp-jsonl"
+                } else {
+                    "pi-jsonl"
+                };
+                match self.provider_window_for_request(request, observation.model.as_deref()) {
+                    Some(resolution) => {
+                        let window = resolution.tokens();
+                        ready_snapshot(
+                            &request.resume_id,
+                            observation.used_tokens,
+                            observation.used_tokens,
+                            window,
+                            window,
+                            observation.model.clone(),
+                            source_tag,
+                            resolution.source_label(),
+                            observed_at,
+                        )
+                    }
+                    None => unknown_window_snapshot(
+                        &request.resume_id,
+                        observation.used_tokens,
+                        observation.model.clone(),
+                        source_tag,
+                        observed_at,
+                    ),
+                }
+            }
+            _ => ContextUsageSnapshot::error("RUNTIME_UNSUPPORTED", observed_at),
+        }
+    }
+}
+
+fn with_window_diagnostic(
+    mut snapshot: ContextUsageSnapshot,
+    diagnostic_code: Option<&str>,
+) -> ContextUsageSnapshot {
+    if let Some(diagnostic_code) = diagnostic_code {
+        snapshot.diagnostic_code = Some(diagnostic_code.to_string());
+    }
+    snapshot
+}
+
+fn unknown_window_snapshot(
+    resume_id: &str,
+    used_tokens: u64,
+    model: Option<String>,
+    usage_source: &str,
     observed_at: i64,
 ) -> ContextUsageSnapshot {
-    let Some(observation) = observation else {
-        return ContextUsageSnapshot::waiting("WAITING_FIRST_RESPONSE", observed_at);
-    };
-    match request.cli.as_str() {
-        "claude" => ready_snapshot(
-            &request.resume_id,
-            observation.used_tokens,
-            observation.used_tokens,
-            200_000,
-            200_000,
-            observation.model.clone(),
-            "claude-jsonl",
-            "claude-default:200k",
-            observed_at,
-        ),
-        "codex" => {
-            let Some(window) = observation.window_tokens else {
-                return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
-            };
-            let Some(effective_window) = window.checked_sub(CODEX_CONTEXT_BASELINE) else {
-                return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
-            };
-            if effective_window == 0 {
-                return ContextUsageSnapshot::error("WINDOW_UNKNOWN", observed_at);
-            }
-            ready_snapshot(
-                &request.resume_id,
-                observation.used_tokens,
-                observation
-                    .used_tokens
-                    .saturating_sub(CODEX_CONTEXT_BASELINE),
-                window,
-                effective_window,
-                observation.model.clone(),
-                "codex-jsonl",
-                "codex-model-context-window",
-                observed_at,
-            )
-        }
-        _ => ContextUsageSnapshot::error("RUNTIME_UNSUPPORTED", observed_at),
+    ContextUsageSnapshot {
+        status: ContextUsageStatus::Ready,
+        used_tokens: Some(used_tokens),
+        effective_used_tokens: Some(used_tokens),
+        window_tokens: None,
+        effective_window_tokens: None,
+        used_percentage: None,
+        remaining_percentage: None,
+        model,
+        usage_source: Some(usage_source.to_string()),
+        window_source: Some("unknown".to_string()),
+        agent_session_id: Some(resume_id.to_string()),
+        parser_version: Some(CONTEXT_USAGE_PARSER_VERSION.to_string()),
+        observed_at,
+        diagnostic_code: Some("WINDOW_UNKNOWN".to_string()),
     }
 }
 
@@ -842,19 +1259,18 @@ fn ready_snapshot(
     window_source: &str,
     observed_at: i64,
 ) -> ContextUsageSnapshot {
-    let percent = ((effective_used
-        .saturating_mul(100)
-        .saturating_add(effective_window / 2))
-        / effective_window)
-        .min(100) as u8;
+    let percent = effective_used
+        .checked_mul(100)
+        .and_then(|value| value.checked_add(effective_window / 2))
+        .map(|value| (value / effective_window).min(100) as u8);
     ContextUsageSnapshot {
         status: ContextUsageStatus::Ready,
         used_tokens: Some(used),
         effective_used_tokens: Some(effective_used),
         window_tokens: Some(window),
         effective_window_tokens: Some(effective_window),
-        used_percentage: Some(percent),
-        remaining_percentage: Some(100u8.saturating_sub(percent)),
+        used_percentage: percent,
+        remaining_percentage: percent.map(|value| 100u8.saturating_sub(value)),
         model,
         usage_source: Some(usage_source.to_string()),
         window_source: Some(window_source.to_string()),
@@ -891,6 +1307,12 @@ fn find_context_session_file(
                     return Some(path);
                 }
             }
+            if matches!(cli, "pi" | "omp")
+                && pi_session_service::read_session_metadata(&path)
+                    .is_some_and(|metadata| metadata.session_id == resume_id)
+            {
+                return Some(path);
+            }
         }
     }
     None
@@ -923,6 +1345,8 @@ fn context_session_roots(
             return vec![match cli {
                 "claude" => wsl_home.join(".claude").join("projects"),
                 "codex" => wsl_home.join(".codex").join("sessions"),
+                "pi" => wsl_home.join(".pi").join("agent").join("sessions"),
+                "omp" => wsl_home.join(".omp").join("agent").join("sessions"),
                 _ => return Vec::new(),
             }];
         }
@@ -934,6 +1358,8 @@ fn context_session_roots(
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"))
             .join("sessions"),
+        "pi" => home.join(".pi").join("agent").join("sessions"),
+        "omp" => home.join(".omp").join("agent").join("sessions"),
         _ => return Vec::new(),
     }]
 }
@@ -1025,6 +1451,13 @@ fn collect_jsonl_files_limited_inner(
 }
 
 fn apply_row_to_day(day: &mut UsageDayPoint, cli_tool: &str, totals: &UsageTotals) {
+    let by_cli = day.by_cli.entry(cli_tool.to_string()).or_default();
+    by_cli.char_count += totals.char_count;
+    by_cli.token_input += totals.token_input;
+    by_cli.token_output += totals.token_output;
+    by_cli.token_cache_read += totals.token_cache_read;
+    by_cli.token_cache_creation += totals.token_cache_creation;
+
     match cli_tool {
         "claude" => {
             day.claude_chars += totals.char_count;
@@ -1069,10 +1502,30 @@ fn aggregate_entries(
     by_date.into_values().collect()
 }
 
+#[cfg(test)]
 fn collect_scan_roots(wsl_distros: &[WslDistro], wsl_vm_running: bool) -> Vec<ScanRoot> {
+    collect_scan_roots_from_home(
+        dirs::home_dir().as_deref(),
+        wsl_distros,
+        wsl_vm_running,
+        true,
+    )
+}
+
+fn collect_scan_roots_from_home(
+    native_home: Option<&Path>,
+    wsl_distros: &[WslDistro],
+    wsl_vm_running: bool,
+    use_native_environment_overrides: bool,
+) -> Vec<ScanRoot> {
     let mut roots = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        collect_home_scan_roots(&home, ScanOrigin::Native, &mut roots);
+    if let Some(home) = native_home {
+        collect_home_scan_roots(
+            home,
+            ScanOrigin::Native,
+            use_native_environment_overrides,
+            &mut roots,
+        );
     }
 
     // VM 已不在跑时忽略缓存里的 Running 条目：访问 \\wsl$ 会重新唤醒 distro
@@ -1104,6 +1557,7 @@ fn collect_scan_roots(wsl_distros: &[WslDistro], wsl_vm_running: bool) -> Vec<Sc
             ScanOrigin::Wsl {
                 distro: distro_name.to_string(),
             },
+            false,
             &mut roots,
         );
     }
@@ -1111,16 +1565,59 @@ fn collect_scan_roots(wsl_distros: &[WslDistro], wsl_vm_running: bool) -> Vec<Sc
     roots
 }
 
-fn collect_home_scan_roots(home: &Path, origin: ScanOrigin, roots: &mut Vec<ScanRoot>) {
+fn collect_home_scan_roots(
+    home: &Path,
+    origin: ScanOrigin,
+    use_environment_overrides: bool,
+    roots: &mut Vec<ScanRoot>,
+) {
     roots.push(ScanRoot {
         cli: "claude",
         path: home.join(".claude").join("projects"),
         origin: origin.clone(),
+        source: UsageScanSource::Jsonl,
     });
     roots.push(ScanRoot {
         cli: "codex",
         path: home.join(".codex").join("sessions"),
         origin: origin.clone(),
+        source: UsageScanSource::Jsonl,
+    });
+    roots.push(ScanRoot {
+        cli: "pi",
+        path: home.join(".pi").join("agent").join("sessions"),
+        origin: origin.clone(),
+        source: UsageScanSource::Jsonl,
+    });
+    roots.push(ScanRoot {
+        cli: "omp",
+        path: home.join(".omp").join("agent").join("sessions"),
+        origin: origin.clone(),
+        source: UsageScanSource::Jsonl,
+    });
+    roots.push(ScanRoot {
+        cli: "gemini",
+        path: home.join(".gemini"),
+        origin: origin.clone(),
+        source: UsageScanSource::Gemini,
+    });
+    roots.push(ScanRoot {
+        cli: "opencode",
+        path: external_usage_session_service::opencode_db_path(home, use_environment_overrides),
+        origin: origin.clone(),
+        source: UsageScanSource::OpenCode,
+    });
+    roots.push(ScanRoot {
+        cli: "grokbuild",
+        path: home.join(".grok").join("sessions"),
+        origin: origin.clone(),
+        source: UsageScanSource::GrokBuild,
+    });
+    roots.push(ScanRoot {
+        cli: "grokbuild",
+        path: home.join(".grok").join("archived_sessions"),
+        origin: origin.clone(),
+        source: UsageScanSource::GrokBuild,
     });
     collect_codex_home_scan_roots(home, origin, roots);
 }
@@ -1144,6 +1641,7 @@ fn collect_codex_home_scan_roots(home: &Path, origin: ScanOrigin, roots: &mut Ve
                 cli: "codex",
                 path,
                 origin: origin.clone(),
+                source: UsageScanSource::Jsonl,
             });
         }
     }
@@ -1177,6 +1675,9 @@ fn session_id_for_path(cli_tool: &str, path: &Path) -> Option<String> {
             .map(|(session_id, _)| session_id)
             .or_else(|| file_stem(path)),
         "claude" => file_stem(path),
+        "pi" | "omp" => {
+            pi_session_service::read_session_metadata(path).map(|metadata| metadata.session_id)
+        }
         _ => None,
     }
 }
@@ -1253,11 +1754,17 @@ fn should_count_input_char(ch: char) -> bool {
 mod tests {
     use super::{
         collect_codex_home_scan_roots, collect_scan_roots, count_input_chars,
-        ready_claude_snapshot, ready_codex_snapshot, valid_context_session_id, wsl_home_from_cwd,
-        ScanOrigin,
+        ready_claude_snapshot, ready_codex_snapshot, ready_snapshot, valid_context_session_id,
+        wsl_home_from_cwd, ContextObservation, ContextRequest, ScanOrigin, UsageStatsService,
+        DEFAULT_CLAUDE_CONTEXT_TOKENS,
     };
+    use crate::models::provider::{Provider, ProviderConfig, ProviderModel, ProviderType};
     use crate::models::{ContextUsageStatus, UsageEntry, WslDistro, WslDistroState};
+    use crate::repository::{Database, HistoryRepository, LaunchRecord, UsageStatsRepository};
+    use crate::services::{LaunchHistoryService, ProviderService};
+    use std::collections::HashMap;
     use std::fs;
+    use std::sync::Arc;
 
     fn wsl_distro(name: &str, state: WslDistroState, default_user: Option<&str>) -> WslDistro {
         WslDistro {
@@ -1309,6 +1816,7 @@ mod tests {
                 token_cache_read: 30,
                 token_cache_creation: 40,
             },
+            1_000_000,
             Some("claude-sonnet".to_string()),
             1,
         );
@@ -1316,10 +1824,7 @@ mod tests {
         assert_eq!(snapshot.status, ContextUsageStatus::Ready);
         assert_eq!(snapshot.used_tokens, Some(80));
         assert_eq!(snapshot.used_percentage, Some(0));
-        assert_eq!(
-            snapshot.window_source.as_deref(),
-            Some("claude-default:200k")
-        );
+        assert_eq!(snapshot.window_source.as_deref(), Some("claude-jsonl"));
     }
 
     #[test]
@@ -1346,6 +1851,456 @@ mod tests {
     }
 
     #[test]
+    fn percentage_overflow_returns_null_without_losing_raw_usage() {
+        let snapshot = ready_snapshot(
+            "overflow-session",
+            u64::MAX,
+            u64::MAX,
+            1_000,
+            1_000,
+            None,
+            "claude-jsonl",
+            "claude-jsonl",
+            1,
+        );
+
+        assert_eq!(snapshot.used_tokens, Some(u64::MAX));
+        assert_eq!(snapshot.used_percentage, None);
+        assert_eq!(snapshot.remaining_percentage, None);
+    }
+
+    fn context_request(cli: &str, model_id: Option<&str>) -> ContextRequest {
+        ContextRequest {
+            record: LaunchRecord {
+                id: 1,
+                project_id: "project".to_string(),
+                project_name: "Project".to_string(),
+                project_path: "/tmp/project".to_string(),
+                launched_at: "2026-01-01T00:00:00Z".to_string(),
+                pty_session_id: Some("pty".to_string()),
+                resume_session_id: Some("resume".to_string()),
+                cli_tool: cli.to_string(),
+                runtime_kind: "local".to_string(),
+                wsl_distro: None,
+                last_prompt: None,
+                workspace_name: None,
+                workspace_path: None,
+                launch_cwd: None,
+                provider_id: Some("provider".to_string()),
+                model_id: model_id.map(str::to_string),
+                provider_selection: None,
+                launch_profile_id: None,
+                workspace_snapshot_id: None,
+                resume_source: None,
+            },
+            pty_session_id: "pty".to_string(),
+            cli: cli.to_string(),
+            resume_id: "resume".to_string(),
+        }
+    }
+
+    fn provider_aware_service(default_model_id: Option<&str>) -> UsageStatsService {
+        let db = Arc::new(Database::new_in_memory().expect("in-memory db"));
+        let history = Arc::new(LaunchHistoryService::new(Arc::new(HistoryRepository::new(
+            db.clone(),
+        ))));
+        let usage_repo = Arc::new(UsageStatsRepository::new(db));
+        let config_path = tempfile::tempdir().expect("provider temp dir");
+        let provider = Provider {
+            id: "provider".to_string(),
+            name: "Provider".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: None,
+            base_url: None,
+            region: None,
+            project_id: None,
+            aws_profile: None,
+            config_dir: None,
+            models: vec![ProviderModel {
+                id: "claude-configured".to_string(),
+                label: None,
+                default_effort: None,
+                context_window_tokens: Some(1_000_000),
+                context_size: None,
+            }],
+            default_model_id: default_model_id.map(str::to_string),
+            is_default: true,
+        };
+        let mut default_provider_ids = HashMap::new();
+        default_provider_ids.insert("claude".to_string(), "other-provider".to_string());
+        let other_provider = Provider {
+            id: "other-provider".to_string(),
+            name: "Other Provider".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: None,
+            base_url: None,
+            region: None,
+            project_id: None,
+            aws_profile: None,
+            config_dir: None,
+            models: vec![ProviderModel {
+                id: "MiniMax-M3-highspeed".to_string(),
+                label: None,
+                default_effort: None,
+                context_window_tokens: Some(1_000_000),
+                context_size: None,
+            }],
+            default_model_id: Some("MiniMax-M3-highspeed".to_string()),
+            is_default: false,
+        };
+        let config = ProviderConfig {
+            providers: vec![provider, other_provider],
+            default_provider_ids,
+            default_provider_ids_version: 2,
+            default_is_system: false,
+        };
+        let path = config_path.path().join("providers.json");
+        fs::write(
+            &path,
+            serde_json::to_string(&config).expect("provider json"),
+        )
+        .expect("write provider config");
+        let providers = Arc::new(ProviderService::new(path));
+        UsageStatsService::new_with_provider(usage_repo, history, providers)
+    }
+
+    #[test]
+    fn claude_context_uses_launch_provider_window_when_jsonl_has_none() {
+        let service = provider_aware_service(None);
+        let request = context_request("claude", Some("claude-configured"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 80_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("claude-configured".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.window_source.as_deref(), Some("provider-model"));
+        assert_eq!(snapshot.diagnostic_code, None);
+    }
+
+    #[test]
+    fn provider_fallback_preserves_an_invalid_jsonl_window_diagnostic() {
+        let service = provider_aware_service(None);
+        let request = context_request("claude", Some("claude-configured"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 80_000,
+                window_tokens: None,
+                window_diagnostic: Some("WINDOW_INVALID".to_string()),
+                model: Some("claude-configured".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.window_source.as_deref(), Some("provider-model"));
+        assert_eq!(snapshot.diagnostic_code.as_deref(), Some("WINDOW_INVALID"));
+    }
+
+    #[test]
+    fn context_uses_observed_model_when_launch_provider_metadata_is_stale() {
+        let service = provider_aware_service(None);
+        let request = context_request("claude", Some("MiniMax-M3-highspeed"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 56_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("MiniMax-M3-highspeed".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.used_percentage, Some(6));
+        assert_eq!(snapshot.window_source.as_deref(), Some("provider-model"));
+    }
+
+    #[test]
+    fn context_without_model_uses_the_launch_provider_default() {
+        let service = provider_aware_service(Some("claude-configured"));
+        let request = context_request("claude", None);
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 80_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: None,
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.window_source.as_deref(), Some("provider-model"));
+    }
+
+    #[test]
+    fn codex_runtime_window_wins_over_provider_metadata() {
+        let service = provider_aware_service(None);
+        let request = context_request("codex", Some("claude-configured"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 139_000,
+                window_tokens: Some(353_000),
+                window_diagnostic: None,
+                model: Some("claude-configured".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(353_000));
+        assert_eq!(snapshot.effective_window_tokens, Some(341_000));
+        assert_eq!(snapshot.window_source.as_deref(), Some("codex-jsonl"));
+    }
+
+    #[test]
+    fn pi_context_uses_provider_window_and_pi_usage_source() {
+        let service = provider_aware_service(None);
+        let request = context_request("pi", Some("claude-configured"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 80_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("claude-configured".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.status, ContextUsageStatus::Ready);
+        assert_eq!(snapshot.used_tokens, Some(80_000));
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.window_source.as_deref(), Some("provider-model"));
+        assert_eq!(snapshot.usage_source.as_deref(), Some("pi-jsonl"));
+    }
+
+    #[test]
+    fn pi_context_reports_unknown_window_without_provider_match() {
+        let service = provider_aware_service(None);
+        let request = context_request("pi", Some("missing-pi-model"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 42_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("missing-pi-model".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.status, ContextUsageStatus::Ready);
+        assert_eq!(snapshot.used_tokens, Some(42_000));
+        assert_eq!(snapshot.window_tokens, None);
+        assert_eq!(snapshot.window_source.as_deref(), Some("unknown"));
+        assert_eq!(snapshot.diagnostic_code.as_deref(), Some("WINDOW_UNKNOWN"));
+        assert_eq!(snapshot.usage_source.as_deref(), Some("pi-jsonl"));
+    }
+
+    #[test]
+    fn claude_context_falls_back_to_1m_when_no_provider_or_observed_model_match() {
+        // 配置里没有任何 model 能 hit（包括 observed_model 也不命中），但 launch
+        // 注入了 provider_service —— 此时 claude 必须走 1M 兜底而不是 WINDOW_UNKNOWN。
+        // 验证 status=Ready、window_tokens=1M、window_source=default-fallback:1m，
+        // 且 percentage 按 used/window 算出。
+        let db = Arc::new(Database::new_in_memory().expect("in-memory db"));
+        let history = Arc::new(LaunchHistoryService::new(Arc::new(HistoryRepository::new(
+            db.clone(),
+        ))));
+        let usage_repo = Arc::new(UsageStatsRepository::new(db));
+        let config_path = tempfile::tempdir().expect("provider temp dir");
+        // provider 存在但没有任何 model 能跟 observed_model 匹配
+        let provider = Provider {
+            id: "provider".to_string(),
+            name: "Provider".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: None,
+            base_url: None,
+            region: None,
+            project_id: None,
+            aws_profile: None,
+            config_dir: None,
+            models: vec![ProviderModel {
+                id: "other-model".to_string(),
+                label: None,
+                default_effort: None,
+                context_window_tokens: Some(100_000),
+                context_size: None,
+            }],
+            default_model_id: Some("other-model".to_string()),
+            is_default: true,
+        };
+        let config = ProviderConfig {
+            providers: vec![provider],
+            default_provider_ids: HashMap::new(),
+            default_provider_ids_version: 2,
+            default_is_system: false,
+        };
+        let path = config_path.path().join("providers.json");
+        fs::write(
+            &path,
+            serde_json::to_string(&config).expect("provider json"),
+        )
+        .expect("write provider config");
+        let providers = Arc::new(ProviderService::new(path));
+        let service = UsageStatsService::new_with_provider(usage_repo, history, providers);
+
+        let request = context_request("claude", Some("totally-unknown-model"));
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 250_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("totally-unknown-model".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.status, ContextUsageStatus::Ready);
+        assert_eq!(
+            snapshot.window_tokens,
+            Some(DEFAULT_CLAUDE_CONTEXT_TOKENS),
+            "三层 lookup 全 miss 时 claude 必须走 1M 兜底而非 WINDOW_UNKNOWN"
+        );
+        assert_eq!(snapshot.effective_window_tokens, Some(1_000_000));
+        assert_eq!(
+            snapshot.window_source.as_deref(),
+            Some("default-fallback:1m")
+        );
+        assert_eq!(snapshot.diagnostic_code, None);
+        // 25% 占比
+        assert_eq!(snapshot.used_percentage, Some(25));
+    }
+
+    #[test]
+    fn codex_does_not_get_the_claude_default_fallback() {
+        // 同一个 miss 场景换成 codex —— codex 需要 `effective = window - 12_000`，
+        // 没有真实 window 不能硬编，必须仍走 WINDOW_UNKNOWN。
+        let db = Arc::new(Database::new_in_memory().expect("in-memory db"));
+        let history = Arc::new(LaunchHistoryService::new(Arc::new(HistoryRepository::new(
+            db.clone(),
+        ))));
+        let usage_repo = Arc::new(UsageStatsRepository::new(db));
+        let config_path = tempfile::tempdir().expect("provider temp dir");
+        let provider = Provider {
+            id: "provider".to_string(),
+            name: "Provider".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: None,
+            base_url: None,
+            region: None,
+            project_id: None,
+            aws_profile: None,
+            config_dir: None,
+            models: vec![],
+            default_model_id: None,
+            is_default: true,
+        };
+        let config = ProviderConfig {
+            providers: vec![provider],
+            default_provider_ids: HashMap::new(),
+            default_provider_ids_version: 2,
+            default_is_system: false,
+        };
+        let path = config_path.path().join("providers.json");
+        fs::write(
+            &path,
+            serde_json::to_string(&config).expect("provider json"),
+        )
+        .expect("write provider config");
+        let providers = Arc::new(ProviderService::new(path));
+        let service = UsageStatsService::new_with_provider(usage_repo, history, providers);
+
+        let request = context_request("codex", None);
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 50_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("totally-unknown-model".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(
+            snapshot.window_tokens, None,
+            "codex 三层 miss 不能套用 claude 的 1M 兜底"
+        );
+        assert_eq!(snapshot.diagnostic_code.as_deref(), Some("WINDOW_UNKNOWN"));
+    }
+
+    #[test]
+    fn context_uses_observed_model_suffix_when_no_provider_match() {
+        // Claude Code 启动后观察到的 model 字段是 `ANTHROPIC_MODEL` 拼后缀的形式——
+        // 例如 `MiniMax-M3-highspeed[1m]`。observed_model 命中后**第一层**就反解出
+        // token 数，不走 Provider DB lookup——与 ccpanel `parse_context_window_from_model`
+        // 对齐。
+        let service = provider_aware_service(None);
+        let request = context_request("claude", None);
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 200_000,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: Some("MiniMax-M3-highspeed[1m]".to_string()),
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.effective_window_tokens, Some(1_000_000));
+        assert_eq!(snapshot.used_percentage, Some(20));
+        assert_eq!(
+            snapshot.window_source.as_deref(),
+            Some("provider-model"),
+            "observed suffix 反解命中归类为 provider-model（与 ccpanel 一致）"
+        );
+        assert_eq!(snapshot.diagnostic_code, None);
+    }
+
+    #[test]
+    fn context_without_window_is_ready_with_raw_usage_and_unknown_diagnostic() {
+        let db = Arc::new(Database::new_in_memory().expect("in-memory db"));
+        let history = Arc::new(LaunchHistoryService::new(Arc::new(HistoryRepository::new(
+            db.clone(),
+        ))));
+        let service = UsageStatsService::new(Arc::new(UsageStatsRepository::new(db)), history);
+        let request = context_request("claude", None);
+        let snapshot = service.context_observation_snapshot(
+            &request,
+            Some(&ContextObservation {
+                used_tokens: 81_234,
+                window_tokens: None,
+                window_diagnostic: None,
+                model: None,
+            }),
+            1,
+        );
+
+        assert_eq!(snapshot.status, ContextUsageStatus::Ready);
+        assert_eq!(snapshot.used_tokens, Some(81_234));
+        assert_eq!(snapshot.effective_used_tokens, Some(81_234));
+        assert_eq!(snapshot.window_tokens, None);
+        assert_eq!(snapshot.used_percentage, None);
+        assert_eq!(snapshot.window_source.as_deref(), Some("unknown"));
+        assert_eq!(snapshot.diagnostic_code.as_deref(), Some("WINDOW_UNKNOWN"));
+    }
+
+    #[test]
     fn wsl_home_resolution_preserves_the_user_segment() {
         let path = wsl_home_from_cwd(
             "Ubuntu-24.04",
@@ -1362,6 +2317,7 @@ mod tests {
         assert!(roots.len() >= 2);
         assert!(roots.iter().any(|root| root.cli == "claude"));
         assert!(roots.iter().any(|root| root.cli == "codex"));
+        assert!(roots.iter().any(|root| root.cli == "pi"));
         assert!(roots.iter().all(|root| root.origin == ScanOrigin::Native));
     }
 
@@ -1380,7 +2336,7 @@ mod tests {
             .iter()
             .filter(|root| matches!(root.origin, ScanOrigin::Wsl { .. }))
             .collect::<Vec<_>>();
-        assert_eq!(wsl_roots.len(), 2);
+        assert_eq!(wsl_roots.len(), 8);
         assert!(wsl_roots.iter().any(|root| {
             let path = root.path.to_string_lossy().replace('\\', "/");
             root.cli == "claude"
@@ -1392,6 +2348,18 @@ mod tests {
             root.cli == "codex"
                 && path.contains("//wsl$/Ubuntu/home/alice")
                 && path.contains(".codex/sessions")
+        }));
+        assert!(wsl_roots.iter().any(|root| {
+            let path = root.path.to_string_lossy().replace('\\', "/");
+            root.cli == "pi"
+                && path.contains("//wsl$/Ubuntu/home/alice")
+                && path.contains(".pi/agent/sessions")
+        }));
+        assert!(wsl_roots.iter().any(|root| {
+            let path = root.path.to_string_lossy().replace('\\', "/");
+            root.cli == "omp"
+                && path.contains("//wsl$/Ubuntu/home/alice")
+                && path.contains(".omp/agent/sessions")
         }));
     }
 

@@ -58,6 +58,9 @@ impl SessionBridgeState {
 enum DaemonStreamMessage {
     Output {
         data: String,
+        /// 本批数据最后一个 raw chunk 的 seq（M3b-2）。旧 daemon 不发 → None。
+        #[serde(default, rename = "endSeq")]
+        end_seq: Option<u64>,
     },
     Exit {
         #[serde(rename = "exitCode")]
@@ -297,12 +300,13 @@ impl TerminalDaemonEventBridge {
     fn handle_stream_message(&self, session_id: &str, text: &str) -> anyhow::Result<bool> {
         let message: DaemonStreamMessage = serde_json::from_str(text)?;
         match message {
-            DaemonStreamMessage::Output { data } => {
+            DaemonStreamMessage::Output { data, end_seq } => {
                 self.emit_to_webview(
                     EV::TERMINAL_OUTPUT,
                     serde_json::to_value(TerminalOutput {
                         session_id: session_id.to_string(),
                         data,
+                        end_seq,
                     })?,
                 )?;
                 Ok(false)
@@ -387,14 +391,25 @@ impl TerminalDaemonEventBridge {
             return Ok(());
         };
 
-        if let Some(delta) = self.apply_snapshot_delta(session_id, &snapshot) {
-            self.emit_to_webview(
-                EV::TERMINAL_OUTPUT,
-                serde_json::to_value(TerminalOutput {
-                    session_id: session_id.to_string(),
-                    data: delta,
-                })?,
-            )?;
+        match self.apply_snapshot_delta(session_id, &snapshot) {
+            SnapshotDelta::Delta(delta) => {
+                self.emit_to_webview(
+                    EV::TERMINAL_OUTPUT,
+                    serde_json::to_value(TerminalOutput {
+                        session_id: session_id.to_string(),
+                        data: delta,
+                        // 轮询降级路径按快照差分产出，坐标系与 raw seq 无关，不产 seq。
+                        end_seq: None,
+                    })?,
+                )?;
+            }
+            SnapshotDelta::Mismatch => {
+                self.emit_to_webview(
+                    EV::TERMINAL_DESYNC,
+                    serde_json::json!({ "sessionId": session_id }),
+                )?;
+            }
+            SnapshotDelta::Unchanged => {}
         }
 
         Ok(())
@@ -436,12 +451,16 @@ impl TerminalDaemonEventBridge {
         &self,
         session_id: &str,
         snapshot: &TerminalReplaySnapshot,
-    ) -> Option<String> {
+    ) -> SnapshotDelta {
         let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
         let state = sessions.entry(session_id.to_string()).or_default();
-        let delta = replay_snapshot_delta(&state.last_snapshot, &snapshot.data)?;
-        state.last_snapshot = snapshot.data.clone();
-        Some(delta)
+        let outcome = replay_snapshot_delta(&state.last_snapshot, &snapshot.data);
+        // Mismatch 也要重置基线：desync 恢复后前端画面 == 当前快照，
+        // 下一轮轮询从此处继续前缀比对。
+        if !matches!(outcome, SnapshotDelta::Unchanged) {
+            state.last_snapshot = snapshot.data.clone();
+        }
+        outcome
     }
 
     fn should_emit_status(&self, session_id: &str, status: &SessionStatusInfo) -> bool {
@@ -550,20 +569,31 @@ fn poll_status_from_session_presence(status: Option<&SessionStatusInfo>) -> Poll
     }
 }
 
-fn replay_snapshot_delta(previous: &str, current: &str) -> Option<String> {
+/// 快照增量三态（M3b-0）：失配不再冒充增量。
+#[derive(Debug, PartialEq)]
+enum SnapshotDelta {
+    Unchanged,
+    Delta(String),
+    /// 当前快照不再以上次快照为前缀（8MB front-drop / 未来的 photo rebase）：
+    /// 中段不连续。把整屏当增量 append 会产生重复画面——唯一诚实做法是发
+    /// desync 走统一快照恢复（前端 reset + 全量重放）。
+    Mismatch,
+}
+
+fn replay_snapshot_delta(previous: &str, current: &str) -> SnapshotDelta {
     if current.is_empty() {
-        return None;
+        return SnapshotDelta::Unchanged;
     }
     if previous.is_empty() {
-        return Some(current.to_string());
+        return SnapshotDelta::Delta(current.to_string());
     }
     if current == previous {
-        return None;
+        return SnapshotDelta::Unchanged;
     }
     if let Some(delta) = current.strip_prefix(previous) {
-        return Some(delta.to_string());
+        return SnapshotDelta::Delta(delta.to_string());
     }
-    Some(current.to_string())
+    SnapshotDelta::Mismatch
 }
 
 fn same_status_payload(left: &SessionStatusInfo, right: &SessionStatusInfo) -> bool {
@@ -629,14 +659,100 @@ mod tests {
     fn replay_snapshot_delta_returns_only_new_suffix() {
         assert_eq!(
             replay_snapshot_delta("\u{1b}[2Jready", "\u{1b}[2Jready\nnext"),
-            Some("\nnext".to_string())
+            SnapshotDelta::Delta("\nnext".to_string())
         );
-        assert_eq!(replay_snapshot_delta("same", "same"), None);
+        assert_eq!(
+            replay_snapshot_delta("same", "same"),
+            SnapshotDelta::Unchanged
+        );
+        assert_eq!(replay_snapshot_delta("", ""), SnapshotDelta::Unchanged);
+        assert_eq!(
+            replay_snapshot_delta("", "fresh"),
+            SnapshotDelta::Delta("fresh".to_string())
+        );
+    }
+
+    #[test]
+    fn replay_snapshot_delta_mismatch_is_desync_not_full_resend() {
+        // M3b-0：前缀断裂（front-drop / photo rebase）绝不把整屏当增量重发——
+        // 那会在前端 append 出重复画面。失配 = 不连续 = desync。
         assert_eq!(
             replay_snapshot_delta("old prefix", "new buffer"),
-            Some("new buffer".to_string())
+            SnapshotDelta::Mismatch
         );
-        assert_eq!(replay_snapshot_delta("", ""), None);
+        assert_eq!(
+            replay_snapshot_delta("abcdef", "cdef-extended"),
+            SnapshotDelta::Mismatch
+        );
+    }
+
+    /// 基线重置不变式（行为侧）：Mismatch 之后基线必须换成**新**快照。
+    ///
+    /// 漏掉这一步的话基线永远停在断裂前的旧内容，之后**每一轮**轮询都判
+    /// Mismatch → 每 100ms 发一次 desync → 前端每轮 reset+全量重放，画面持续
+    /// 闪烁且永不收敛。症状看着像「daemon 一直在丢数据」，实际是基线卡住了。
+    /// 判据：连续两轮同一快照，第二轮必须 Unchanged 而不是再发一次 desync。
+    #[test]
+    fn mismatch_baseline_reset_makes_a_repeated_snapshot_unchanged() {
+        // 模拟轮询循环：非 Unchanged 即重置基线（两侧实现的共同规格）。
+        let mut baseline = String::new();
+        let mut round = |current: &str| {
+            let outcome = replay_snapshot_delta(&baseline, current);
+            if !matches!(outcome, SnapshotDelta::Unchanged) {
+                baseline = current.to_string();
+            }
+            outcome
+        };
+
+        assert_eq!(
+            round("old prefix"),
+            SnapshotDelta::Delta("old prefix".to_string()),
+            "首轮空基线 = 全量增量"
+        );
+        assert_eq!(
+            round("new buffer"),
+            SnapshotDelta::Mismatch,
+            "前缀断裂 = 失配"
+        );
+        assert_eq!(
+            round("new buffer"),
+            SnapshotDelta::Unchanged,
+            "基线没重置：同一快照被反复判 Mismatch，desync 风暴"
+        );
+        assert_eq!(
+            round("new buffer tail"),
+            SnapshotDelta::Delta(" tail".to_string()),
+            "重置后的基线必须能继续做前缀增量"
+        );
+    }
+
+    /// 基线重置不变式（接线侧）。
+    ///
+    /// 上面那条锁的是规格，这条锁的是**本文件真的照规格接了线**——
+    /// `apply_snapshot_delta` 依赖 `AppHandle<Wry>`，`tauri::test::mock_app()`
+    /// 只给得出 `MockRuntime` 句柄，构造不出来，所以行为测试够不到它。
+    /// 删掉 Mismatch 分支的基线赋值不会有任何测试变红，这条扫源码补上缺口
+    /// （与 boundary_events / daemonEventContract 的扫源码守卫同款手法）。
+    #[test]
+    fn apply_snapshot_delta_resets_baseline_on_non_unchanged_outcomes() {
+        let source = include_str!("terminal_daemon_event_bridge.rs");
+        // 只看生产代码段，避免扫到本测试自己的文本而自证。
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        let body = production
+            .split("fn apply_snapshot_delta")
+            .nth(1)
+            .expect("apply_snapshot_delta must exist")
+            .split("\n    fn ")
+            .next()
+            .expect("function body");
+
+        assert!(
+            body.contains("SnapshotDelta::Unchanged") && body.contains("state.last_snapshot ="),
+            "Mismatch/Delta 之后必须重置基线，否则每轮都重发 desync"
+        );
     }
 
     #[test]
@@ -671,7 +787,19 @@ mod tests {
         match serde_json::from_str::<DaemonStreamMessage>(r#"{"type":"output","data":"ready"}"#)
             .expect("output message")
         {
-            DaemonStreamMessage::Output { data } => assert_eq!(data, "ready"),
+            DaemonStreamMessage::Output { data, end_seq } => {
+                assert_eq!(data, "ready");
+                assert_eq!(end_seq, None, "旧 daemon 不发 endSeq，必须解析为 None");
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        match serde_json::from_str::<DaemonStreamMessage>(
+            r#"{"type":"output","data":"ready","endSeq":42}"#,
+        )
+        .expect("output message with seq")
+        {
+            DaemonStreamMessage::Output { end_seq, .. } => assert_eq!(end_seq, Some(42)),
             other => panic!("unexpected message: {other:?}"),
         }
 
@@ -695,17 +823,17 @@ mod tests {
         }
     }
 
-    fn text_frame(payload: &str) -> Result<WsMessage, WsError> {
-        Ok(WsMessage::Text(payload.into()))
+    fn text_frame(payload: &str) -> WsMessage {
+        WsMessage::Text(payload.into())
     }
 
     /// 竞态回归：状态轮询判定会话消失时，队列里的 killed/reason 不能因 socket drop 丢失。
     #[tokio::test]
     async fn drain_delivers_queued_killed_before_bridge_exits() {
         let mut stream = futures_util::stream::iter(vec![
-            text_frame(r#"{"type":"output","data":"bye"}"#),
-            text_frame(r#"{"type":"killed","reason":"mcp"}"#),
-            text_frame(r#"{"type":"output","data":"never read"}"#),
+            Ok(text_frame(r#"{"type":"output","data":"bye"}"#)),
+            Ok(text_frame(r#"{"type":"killed","reason":"mcp"}"#)),
+            Ok(text_frame(r#"{"type":"output","data":"never read"}"#)),
         ]);
 
         let mut seen = Vec::new();
@@ -738,7 +866,7 @@ mod tests {
         );
 
         let mut stream =
-            futures_util::stream::iter(vec![text_frame(r#"{"type":"killed","reason":"mcp"}"#)]);
+            futures_util::stream::iter(vec![Ok(text_frame(r#"{"type":"killed","reason":"mcp"}"#))]);
         let mut forwarded = Vec::new();
         let terminated = drain_ready_messages_with(&mut stream, Duration::ZERO, |text| {
             let message = serde_json::from_str::<DaemonStreamMessage>(text)?;
@@ -770,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn drain_returns_false_when_no_terminal_message_is_queued() {
         let mut stream =
-            futures_util::stream::iter(vec![text_frame(r#"{"type":"output","data":"alive"}"#)]);
+            futures_util::stream::iter(vec![Ok(text_frame(r#"{"type":"output","data":"alive"}"#))]);
 
         let terminated = drain_ready_messages_with(&mut stream, Duration::ZERO, |_| Ok(false))
             .await
@@ -783,7 +911,7 @@ mod tests {
     async fn drain_stops_at_close_frame_without_consuming_rest() {
         let mut stream = futures_util::stream::iter(vec![
             Ok(WsMessage::Close(None)),
-            text_frame(r#"{"type":"killed","reason":"mcp"}"#),
+            Ok(text_frame(r#"{"type":"killed","reason":"mcp"}"#)),
         ]);
 
         let mut seen = 0usize;

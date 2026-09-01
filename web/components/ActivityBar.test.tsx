@@ -59,16 +59,33 @@ describe("ActivityBar", () => {
   it("渲染主视图图标集合（含 Home 与 设置）以及 LayoutBar 桩", () => {
     const { container } = renderBar();
     expect(screen.getByTestId("layout-bar-stub")).toBeInTheDocument();
-    // Home + explorer/ssh/orchestration + 资源中心 + todo + settings = 7 按钮
+    // Home + explorer + media + ssh/todo + 添加模块 + settings = 7 按钮
     //（files 与 sessions 图标已移除：Explorer 侧栏自带 文件 / 最近启动 tab）
+    expect(container.querySelectorAll("button")).toHaveLength(7);
+  });
+
+  it("左栏只有一个媒体入口，点击后进入共用媒体工作区", async () => {
+    const user = userEvent.setup();
+    const { container } = renderBar();
+    const mediaButton = screen.getByRole("button", { name: "媒体生成" });
+
+    await user.click(mediaButton);
+    expect(useActivityBarStore.getState().appViewMode).toBe("imageGen");
+    expect(mediaButton).toHaveAttribute("aria-label", "媒体生成");
+
+    expect(screen.queryByRole("button", { name: "生图" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "生视频" })).not.toBeInTheDocument();
+    await user.click(mediaButton);
+    expect(useActivityBarStore.getState().appViewMode).toBe("panes");
     expect(container.querySelectorAll("button")).toHaveLength(7);
   });
 
   it("不再有 sessions 竖排入口：explorer 之后紧跟 ssh（最近启动已迁至 Explorer 顶部 tab）", async () => {
     const user = userEvent.setup();
     const { container } = renderBar();
-    // 索引 2 原为 sessions，现应为 ssh
-    await user.click(container.querySelectorAll("button")[2]);
+    const sshButton = container.querySelector('[data-module-id="ssh"] button');
+    expect(sshButton).not.toBeNull();
+    await user.click(sshButton!);
     expect(useActivityBarStore.getState().activeView).toBe("ssh");
   });
 
@@ -85,23 +102,19 @@ describe("ActivityBar", () => {
     expect(useActivityBarStore.getState().appViewMode).toBe("home");
   });
 
-  it("点击资源中心图标切换到 resources 视图模式", async () => {
-    const user = userEvent.setup();
-    const { container } = renderBar();
-    // 资源中心是倒数第三个（todo、settings 之前）
-    const buttons = container.querySelectorAll("button");
-    const resourcesBtn = buttons[buttons.length - 3];
-    await user.click(resourcesBtn);
-    expect(useActivityBarStore.getState().appViewMode).toBe("resources");
-  });
-
-  it("点击 Todo 图标切换到 todo 视图模式", async () => {
+  it("点击 Todo 图标进入视图，再次点击折叠任务侧栏", async () => {
     const user = userEvent.setup();
     const { container } = renderBar();
     const buttons = container.querySelectorAll("button");
-    const todoBtn = buttons[buttons.length - 2];
+    // 底部固定两枚：添加模块、设置；todo 是模块区最后一枚
+    const todoBtn = buttons[buttons.length - 3];
     await user.click(todoBtn);
     expect(useActivityBarStore.getState().appViewMode).toBe("todo");
+    expect(useActivityBarStore.getState().sidebarVisible).toBe(true);
+
+    await user.click(todoBtn);
+    expect(useActivityBarStore.getState().appViewMode).toBe("todo");
+    expect(useActivityBarStore.getState().sidebarVisible).toBe(false);
   });
 
   it("点击底部设置按钮打开设置对话框", async () => {
@@ -124,25 +137,24 @@ describe("ActivityBar", () => {
     expect(state.activeView).toBe("explorer");
   });
 
-  it("有运行中的编排任务时 orchestration 图标显示数量徽标", () => {
+  it("keeps orchestration out of the activity bar even with running tasks", () => {
+    useModulePrefsStore.getState().setPosition("orchestration", "activityBar");
     useOrchestratorStore.setState({
       bindings: [binding("running"), binding("waiting")],
     });
-    renderBar();
-    // 2 个 running/waiting → 徽标数字 2
-    expect(screen.getByText("2")).toBeInTheDocument();
+    const { container } = renderBar();
+    expect(container.querySelector('[data-module-id="orchestration"]')).not.toBeInTheDocument();
   });
 
   it("只渲染启用且位于左栏的注册模块", () => {
-    useModulePrefsStore.getState().setPosition("resources", "rightDock");
+    useModulePrefsStore.getState().setPosition("ssh", "rightDock");
     useModulePrefsStore.getState().setPosition("todo", "hidden");
     useModulePrefsStore.getState().setEnabled("orchestration", false);
 
     const { container } = renderBar();
 
-    expect(container.querySelector('[data-module-id="ssh"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-module-id="ssh"]')).not.toBeInTheDocument();
     expect(container.querySelector('[data-module-id="orchestration"]')).not.toBeInTheDocument();
-    expect(container.querySelector('[data-module-id="resources"]')).not.toBeInTheDocument();
     expect(container.querySelector('[data-module-id="todo"]')).not.toBeInTheDocument();
   });
 
@@ -167,13 +179,28 @@ describe("ActivityBar", () => {
     });
   });
 
+  it("经底部「添加模块」把会话历史放上左栏后即渲染出该图标", async () => {
+    const user = userEvent.setup();
+    const { container } = renderBar();
+
+    expect(container.querySelector('[data-module-id="sessionHistory"]')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId("module-add-trigger"));
+    await user.click(await screen.findByTestId("module-add-sessionHistory"));
+
+    expect(container.querySelector('[data-module-id="sessionHistory"]')).toBeInTheDocument();
+  });
+
   it("Home 处于激活态时按钮带激活背景样式与左缘 accent 竖条", () => {
     useActivityBarStore.setState({ appViewMode: "home" });
     const { container } = renderBar();
     const homeBtn = container.querySelectorAll("button")[0] as HTMLElement;
+    const explorerBtn = container.querySelectorAll("button")[1] as HTMLElement;
     expect(homeBtn.style.background).toContain("app-activity-item-active");
     // demo 式激活指示条：激活项左缘 3px accent 竖条
-    const indicator = homeBtn.parentElement?.querySelector('[aria-hidden]');
+    const indicator = homeBtn.parentElement?.querySelector('span[aria-hidden]');
     expect(indicator).not.toBeNull();
+    expect(explorerBtn.style.background).toBe("");
+    expect(explorerBtn.parentElement?.querySelector('span[aria-hidden]')).toBeNull();
   });
 });

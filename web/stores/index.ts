@@ -27,6 +27,12 @@ export {
   useTerminalRestoreLogStore,
 } from "./useTerminalRestoreLogStore";
 export { TERMINAL_LAYOUT_CHANGED_EVENT, usePanesStore } from "./usePanesStore";
+export { useResumeBindingStore } from "./useResumeBindingStore";
+export {
+  useTerminalPathLinkStore,
+  type TerminalPathLinkAction,
+  type TerminalPathLinkDialogState,
+} from "./useTerminalPathLinkStore";
 export {
   useLayoutUiStore,
   type LayoutBarDensity,
@@ -56,8 +62,10 @@ export { useNotificationStore } from "./useNotificationStore";
 export { useSelfChatStore } from "./useSelfChatStore";
 export { useFileBrowserStore } from "./useFileBrowserStore";
 export { useEditorTabsStore, type EditorTab } from "./useEditorTabsStore";
+export { useEditorRevealStore, type EditorRevealRequest } from "./useEditorRevealStore";
 export { useUpdateStore } from "./useUpdateStore";
 export { useSshMachinesStore } from "./useSshMachinesStore";
+export { useSshMachinePreferencesStore } from "./useSshMachinePreferencesStore";
 export { useEnvironmentStore } from "./useEnvironmentStore";
 export { useProcessMonitorStore } from "./useProcessMonitorStore";
 export { useResourceStatsStore } from "./useResourceStatsStore";
@@ -66,9 +74,25 @@ export { useUsageStatsStore } from "./useUsageStatsStore";
 export { useContextUsageStore } from "./useContextUsageStore";
 export { useSharedMcpStore } from "./useSharedMcpStore";
 export { useOrchestratorStore } from "./useOrchestratorStore";
+export { useCanvasDisplayStore, type CanvasAnimationIntensity } from "./useCanvasDisplayStore";
+export { useCanvasStore } from "./useCanvasStore";
+export { useMediaStore } from "./useMediaStore";
+export { useComfySchemaStore, type ComfySchemaEntry } from "./useComfySchemaStore";
+export { useComfyWorkflowTemplateStore } from "./useComfyWorkflowTemplateStore";
+export { useMediaStudioStore, type MediaStudioKind, type MediaStudioSelection } from "./useMediaStudioStore";
+export { useMediaCanvasStore } from "./useMediaCanvasStore";
 export { useVoiceInputStore } from "./useVoiceInputStore";
+export { useTaskQueueStore } from "./useTaskQueueStore";
 export { useWallpaperStore } from "./useWallpaperStore";
 export { useRightDockStore, type RightDockView } from "./useRightDockStore";
+export { useSshMachineDialogStore } from "./useSshMachineDialogStore";
+export { useSshRemoteFilesStore } from "./useSshRemoteFilesStore";
+export {
+  useSshRemoteFilePreferencesStore,
+  type SshFileSortDirection,
+  type SshFileSortKey,
+  type SshFileViewMode,
+} from "./useSshRemoteFilePreferencesStore";
 export {
   createDefaultModulePreferences,
   createModulePreferencesForPreset,

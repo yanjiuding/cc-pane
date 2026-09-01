@@ -1,4 +1,8 @@
 import type { CreateSessionRequest } from "@/types";
+import { clearSeqTracker } from "@/components/panes/terminalOutputSeqTracker";
+import { clearOutputAck } from "./terminalOutputAck";
+import { disposeSessionScopedResources } from "@/lib/tabLifecycle/sessionScopedResources";
+import { asPtySessionId } from "@/types/ids";
 import { devDebugLog } from "@/utils/devLogger";
 
 export interface TerminalReplaySnapshot {
@@ -24,9 +28,32 @@ export interface TerminalWriteOptions {
 
 export interface QueuedTerminalInput {
   data: string;
+  /**
+   * 这段输入的来源。必须逐条记而不是整队记：合批会把同一窗口内的多条拼成一个字符串，
+   * 若把用户按键和前端代答的查询回复混进同一次写入，后端就无从分辨——而两者该受的
+   * 待遇相反（回显开着时按键**应该**回显，代答回复则必须抑制）。
+   */
+  source: TerminalWriteSource;
   traceId?: number;
   resolve: () => void;
   reject: (error: unknown) => void;
+}
+
+/**
+ * 把一批待写输入切成**连续同源段**。顺序一字不变，只是不把用户按键和前端代答的
+ * 查询回复揉进同一次写入——后端要靠来源决定回显开着时该不该抑制，混批等于把这个
+ * 信息抹掉。同源的连续多段仍然合并，批处理的收益不受影响。
+ */
+export function splitInputRunsBySource(
+  batch: QueuedTerminalInput[],
+): Array<{ source: TerminalWriteSource; items: QueuedTerminalInput[] }> {
+  const runs: Array<{ source: TerminalWriteSource; items: QueuedTerminalInput[] }> = [];
+  for (const item of batch) {
+    const tail = runs[runs.length - 1];
+    if (tail && tail.source === item.source) tail.items.push(item);
+    else runs.push({ source: item.source, items: [item] });
+  }
+  return runs;
 }
 
 export interface TerminalInputQueue {
@@ -95,21 +122,29 @@ export function isWebSocketDesyncMessage(message: unknown): boolean {
   }
 }
 
-export function parseWebSocketOutput(message: unknown): string {
-  if (typeof message !== "string") return "";
+export interface ParsedWebSocketOutput {
+  data: string;
+  /** 本批数据最后一个 raw chunk 的 seq（M3b-2）。旧 daemon / 非 output 帧无。 */
+  endSeq?: number;
+}
+
+export function parseWebSocketOutput(message: unknown): ParsedWebSocketOutput {
+  if (typeof message !== "string") return { data: "" };
   try {
-    const parsed = JSON.parse(message) as { type?: string; data?: unknown };
+    const parsed = JSON.parse(message) as { type?: string; data?: unknown; endSeq?: unknown };
     if (parsed.type === "output" && typeof parsed.data === "string") {
-      return parsed.data;
+      return typeof parsed.endSeq === "number"
+        ? { data: parsed.data, endSeq: parsed.endSeq }
+        : { data: parsed.data };
     }
     // 其他结构化消息（exit/killed/未来类型）不是终端输出，不能注入 xterm
     if (typeof parsed.type === "string") {
-      return "";
+      return { data: "" };
     }
   } catch {
-    return message;
+    return { data: message };
   }
-  return message;
+  return { data: message };
 }
 
 /**
@@ -146,4 +181,15 @@ export function removeSubscriber<T>(
   if (!set) return;
   set.delete(callback);
   if (set.size === 0) map.delete(sessionId);
+}
+
+/** 会话已死：回收所有已登记的 per-session 前端资源。 */
+export function disposeTerminalSessionResources(sessionId: string): void {
+  // seq 记账是会话键卫星态（M3b-2）：会话死了锚点必须一并清，否则重建同名
+  // 会话会带着旧 seq 记账拍出错配照片。
+  clearSeqTracker(sessionId);
+  // 流控回执同理，且必须**先补发最后一次 ACK 再清**（clearOutputAck 内部已如此）：
+  // 直接丢账会让上游把这批字节永远算作在途，同名会话重建后带着旧债起步。
+  clearOutputAck(sessionId);
+  disposeSessionScopedResources(asPtySessionId(sessionId));
 }

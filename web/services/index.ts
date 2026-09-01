@@ -1,5 +1,26 @@
 export { projectService } from "./projectService";
 export { terminalService } from "./terminalService";
+export {
+  abortPiRpcSession,
+  getPiRpcSession,
+  getPiRpcState,
+  listPiRpcSessions,
+  listenPiRpcEvents,
+  PI_RPC_EVENT,
+  piRpcService,
+  PiRpcUnavailableError,
+  promptPiRpcSession,
+  startPiRpcSession,
+  stopPiRpcSession,
+} from "./piRpcService";
+export type { PiRpcEventHandler } from "./piRpcService";
+export { getRecoverySnapshot } from "./terminalRecovery";
+export { terminalPathLinkService } from "./terminalPathLinkService";
+export type {
+  ResolvedTerminalPathLink,
+  TerminalPathDesktopAction,
+  TerminalPathKind,
+} from "./terminalPathLinkService";
 export { usageStatsService } from "./usageStatsService";
 export { historyService } from "./historyService";
 export { claudeService } from "./claudeService";
@@ -56,6 +77,7 @@ export type {
 export type { WorktreeInfo } from "./worktreeService";
 export type { PlanEntry } from "./planService";
 export { filesystemService } from "./filesystemService";
+export { sshFileService } from "./sshFileService";
 export { selfChatService } from "./selfChatService";
 export { screenshotService } from "./screenshotService";
 export { voiceService } from "./voiceService";
@@ -84,5 +106,10 @@ export type {
   BrowserPageLoadEvent,
   BrowserTitleChangedEvent,
 } from "./browserService";
+export { dshService } from "./dshService";
+export type { DshInstance } from "./dshService";
 export { workspaceSnapshotService } from "./workspaceSnapshotService";
 export { taskBindingService } from "./taskBindingService";
+export { canvasSnapshotService } from "./canvasSnapshotService";
+export { mediaService } from "./mediaService";
+export { taskQueueService, TaskQueueUnavailableError } from "./taskQueueService";

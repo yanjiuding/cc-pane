@@ -130,9 +130,10 @@ fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
             )),
         ),
     );
-    let usage_stats_service = Arc::new(UsageStatsService::new(
+    let usage_stats_service = Arc::new(UsageStatsService::new_with_isolated_scan_home(
         usage_stats_repo,
         launch_history_service.clone(),
+        root.join("scan-home"),
     ));
     let memory_service =
         Arc::new(cc_panes_core::services::MemoryService::new_memory().expect("memory"));
@@ -151,6 +152,9 @@ fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
         spec_service: Arc::new(SpecService::new(spec_repo, todo_service)),
         task_binding_service: Arc::new(TaskBindingService::new(task_binding_repo)),
         launch_history_service,
+        media_service: Arc::new(cc_panes_core::services::MediaService::new(Arc::new(
+            cc_panes_core::repository::MediaRepository::new(db.clone()),
+        ))),
         layout_snapshot_service: Arc::new(LayoutSnapshotService::new(db.clone())),
         launch_profile_service,
         quick_command_service: Arc::new(cc_panes_core::services::QuickCommandService::new(

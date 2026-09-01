@@ -2,7 +2,8 @@
 // keep-alive 语义：每个视图首次访问时挂载，之后用 display:none 隐藏——切换是纯
 // display 翻转，不重建视图树（尤其终端 xterm），与布局切换器对非当前布局的处理同模式。
 // 终端在隐藏期间保持挂载；重新显示时 TerminalView 的 ResizeObserver 负责 refit。
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import Sidebar from "@/components/Sidebar";
 import SidebarTransition from "@/components/layout/SidebarTransition";
 import { PaneContainer } from "@/components/panes";
@@ -13,27 +14,36 @@ import TodoManager from "@/components/todo/TodoManager";
 import { SelfChatManager } from "@/components/selfchat";
 import { HomeDashboard } from "@/components/home";
 import { ProvidersPanel } from "@/components/providers";
-import ResourceHub from "@/components/resources/ResourceHub";
 import OrchestrationOverlay from "@/components/orchestration/OrchestrationOverlay";
+import PaneFlowOverlay from "@/components/canvas/PaneFlowOverlay";
 import { LayoutVisibilityContext } from "@/contexts/LayoutVisibilityContext";
 import LayoutTopBar from "@/components/layoutbar/LayoutTopBar";
 import MainWallpaperLayer from "@/components/layout/MainWallpaperLayer";
-import { usePanesStore, useActivityBarStore, useLayoutUiStore, useWallpaperStore, type AppViewMode } from "@/stores";
+import { useCanvasDisplayStore, usePanesStore, useActivityBarStore, useLayoutUiStore, useWallpaperStore, type AppViewMode } from "@/stores";
 import type { OpenTerminalOptions } from "@/types";
+import type { MediaStudioKind } from "@/stores/useMediaStudioStore";
+
+// Keep the media workspace out of the initial terminal module graph. Besides
+// reducing startup work, this lets the existing terminal-only test doubles and
+// lightweight web deployments omit media-specific dependencies until opened.
+const MediaStudio = lazy(() => import("@/components/media/MediaStudio"));
 
 interface MainViewSwitcherProps {
   onOpenTerminal: (opts: OpenTerminalOptions) => void;
 }
 
 export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherProps) {
+  const { t: mediaT } = useTranslation("media");
   const rootPane = usePanesStore((s) => s.rootPane);
   const layouts = usePanesStore((s) => s.layouts);
   const currentLayoutId = usePanesStore((s) => s.currentLayoutId);
 
   const layoutSwitcherMode = useLayoutUiStore((s) => s.switcherMode);
+  const canvasDisplayMode = useCanvasDisplayStore((s) => s.mode);
   const sidebarVisible = useActivityBarStore((s) => s.sidebarVisible);
   const activeView = useActivityBarStore((s) => s.activeView);
   const appViewMode = useActivityBarStore((s) => s.appViewMode);
+  const setAppViewMode = useActivityBarStore((s) => s.setAppViewMode);
   const orchestrationOverlayOpen = useActivityBarStore((s) => s.orchestrationOverlayOpen);
   const closeOrchestrationOverlay = useActivityBarStore((s) => s.closeOrchestrationOverlay);
   // 原子字段 selector（布尔），不在 selector 里做对象解析
@@ -46,11 +56,15 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
     (activeView === "orchestration" && sidebarVisible);
   // orchestration 是"panes + overlay"的兼容态，不是独立全屏视图
   const effectiveAppViewMode = appViewMode === "orchestration" ? "panes" : appViewMode;
-  // Sidebar 只属于 panes / files 两种模式
+  const mediaActive = effectiveAppViewMode === "imageGen" || effectiveAppViewMode === "videoGen";
+  const mediaKind: MediaStudioKind = effectiveAppViewMode === "videoGen" ? "video" : "image";
+  // Todo 与 panes/files 共用同一个侧栏过渡容器，切换模块时宽度保持稳定。
   const shouldShowSidebar =
     sidebarVisible &&
     activeView !== "orchestration" &&
-    (effectiveAppViewMode === "panes" || effectiveAppViewMode === "files");
+    (effectiveAppViewMode === "panes"
+      || effectiveAppViewMode === "files"
+      || effectiveAppViewMode === "todo");
 
   // keep-alive：记录访问过的模式；未访问过的不挂载（保持启动开销不变）
   const [visited, setVisited] = useState<ReadonlySet<AppViewMode>>(
@@ -72,13 +86,17 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
     isActive(mode) ? undefined : { display: "none" };
 
   return (
-    <>
-      {/* 侧边栏（panes/files 共用同一实例，activeView 驱动内容；过渡结束后卸载） */}
+    <TodoManager scope="" scopeRef="" enabled={isMounted("todo")}>
+      {({ sidebar: todoSidebar, content: todoContent }) => (
+        <>
+      {/* panes/files/todo 共用同一侧栏实例，模块切换不会触发不同的进出场动画。 */}
       <SidebarTransition visible={shouldShowSidebar}>
-        <Sidebar
-          activeView={activeView}
-          onOpenTerminal={onOpenTerminal}
-        />
+        {isActive("todo") ? todoSidebar : (
+          <Sidebar
+            activeView={activeView}
+            onOpenTerminal={onOpenTerminal}
+          />
+        )}
       </SidebarTransition>
 
       {/* 首页仪表盘 */}
@@ -87,10 +105,13 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
           <HomeDashboard onOpenTerminal={onOpenTerminal} />
         </div>
       )}
-      {/* Todo 全屏模式 */}
+      {/* Todo 主内容；任务列表由上方共享侧栏承载。 */}
       {isMounted("todo") && (
-        <div className="flex-1 overflow-hidden" style={viewStyle("todo")}>
-          <TodoManager scope="" scopeRef="" />
+        <div
+          className="flex-1 overflow-hidden"
+          style={{ background: "var(--app-panel-bg)", ...viewStyle("todo") }}
+        >
+          {todoContent}
         </div>
       )}
       {/* Self-Chat 全屏模式 */}
@@ -105,10 +126,15 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
           <ProvidersPanel />
         </div>
       )}
-      {/* 资源中心：Provider / Skills / MCP 三合一大页面 */}
-      {isMounted("resources") && (
-        <div className="flex-1 overflow-hidden" style={viewStyle("resources")}>
-          <ResourceHub />
+      {/* 生图与生视频共用一个媒体工作区；类型切换只替换工作区内部的表单。 */}
+      {mediaActive && (
+        <div className="flex h-full min-w-0 flex-1 overflow-hidden" data-testid="media-workspace-shell">
+          <Suspense fallback={<div className="flex h-full w-full items-center justify-center text-xs" style={{ color: "var(--app-text-tertiary)" }}>{mediaT("loadingMediaWorkspace")}</div>}>
+            <MediaStudio
+              kind={mediaKind}
+              onKindChange={(nextKind) => setAppViewMode(nextKind === "image" ? "imageGen" : "videoGen")}
+            />
+          </Suspense>
         </div>
       )}
       {/* Files 模式：文件编辑面板（侧边栏文件浏览器在上方共用 Sidebar） */}
@@ -154,23 +180,36 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
               </div>
             )}
             <div className="relative z-[1] min-h-0 flex-1 overflow-hidden">
-              {layouts.map((layout) => {
-                const isCurrent = layout.id === currentLayoutId;
-                return (
-                  <LayoutVisibilityContext.Provider key={layout.id} value={isCurrent && isActive("panes")}>
-                    <div
-                      className="h-full w-full"
-                      style={{ display: isCurrent ? "block" : "none" }}
-                    >
-                      {layout.kind === "starred" ? (
-                        <StarredPanel />
-                      ) : (
-                        <PaneContainer pane={isCurrent ? rootPane : layout.rootPane} />
-                      )}
-                    </div>
-                  </LayoutVisibilityContext.Provider>
-                );
-              })}
+              <div
+                className="h-full w-full"
+                style={{ display: canvasDisplayMode === "panel" ? "block" : "none" }}
+                data-terminal-layout-view
+              >
+                {layouts.map((layout) => {
+                  const isCurrent = layout.id === currentLayoutId;
+                  return (
+                    <LayoutVisibilityContext.Provider key={layout.id} value={isCurrent && isActive("panes") && canvasDisplayMode === "panel"}>
+                      <div
+                        className="h-full w-full"
+                        style={{ display: isCurrent ? "block" : "none" }}
+                      >
+                        {layout.kind === "starred" ? (
+                          <StarredPanel />
+                        ) : (
+                          <PaneContainer pane={isCurrent ? rootPane : layout.rootPane} />
+                        )}
+                      </div>
+                    </LayoutVisibilityContext.Provider>
+                  );
+                })}
+              </div>
+              <div
+                className="h-full w-full"
+                style={{ display: canvasDisplayMode === "canvas" ? "block" : "none" }}
+                data-terminal-canvas-view
+              >
+                <PaneFlowOverlay />
+              </div>
             </div>
           </DndPaneProvider>
         </div>
@@ -178,6 +217,8 @@ export default function MainViewSwitcher({ onOpenTerminal }: MainViewSwitcherPro
       {showOrchestrationOverlay && (
         <OrchestrationOverlay onClose={closeOrchestrationOverlay} />
       )}
-    </>
+        </>
+      )}
+    </TodoManager>
   );
 }

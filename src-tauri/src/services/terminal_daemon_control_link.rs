@@ -51,6 +51,12 @@ impl TerminalDaemonControlLink {
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
+
+    /// 上报当前共享 MCP running URL 全量表；连接断开时由 watch 保留最新值，
+    /// 下一次 control 连接建立后补发。
+    pub fn report_shared_mcp_urls(urls: HashMap<String, String>) {
+        report_shared_mcp_urls(urls);
+    }
 }
 
 struct ControlConnectionGuard {
@@ -70,6 +76,167 @@ impl Drop for ControlConnectionGuard {
     }
 }
 
+/// 待上报的 hidden 会话全集（隐藏零投递闸门的上行，docs/78 §4）。
+///
+/// 用 watch 而非 mpsc：上报是**全量覆盖**语义（daemon 侧按连接替换整个集合），
+/// 中间状态没有价值，断线重连后只需补发最新值。None = 尚无上报。
+type HiddenChannel = (
+    tokio::sync::watch::Sender<Option<Vec<String>>>,
+    tokio::sync::watch::Receiver<Option<Vec<String>>>,
+);
+
+fn hidden_sessions_channel() -> &'static HiddenChannel {
+    static CHANNEL: std::sync::OnceLock<HiddenChannel> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(|| tokio::sync::watch::channel(None))
+}
+
+/// 前端经 Tauri command 调用：声明当前不可见的会话全集。
+///
+/// **不保证送达**（daemon 可能是旧版或断线）——调用方不得据此放松前端积压
+/// 兜底；这只是让 daemon 有机会在源头断流。
+pub fn report_hidden_sessions(sessions: Vec<String>) {
+    let _ = hidden_sessions_channel().0.send(Some(sessions));
+}
+
+fn hidden_sessions_message(sessions: &[String]) -> String {
+    serde_json::json!({ "type": "hiddenSessions", "sessions": sessions }).to_string()
+}
+
+type SharedMcpUrlsChannel = (
+    tokio::sync::watch::Sender<Option<HashMap<String, String>>>,
+    tokio::sync::watch::Receiver<Option<HashMap<String, String>>>,
+);
+
+fn shared_mcp_urls_channel() -> &'static SharedMcpUrlsChannel {
+    static CHANNEL: std::sync::OnceLock<SharedMcpUrlsChannel> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(|| tokio::sync::watch::channel(None))
+}
+
+/// 上报当前共享 MCP running URL 全量表；连接断开时由 watch 保留最新值，
+/// 下一次 control 连接建立后补发。
+pub fn report_shared_mcp_urls(urls: HashMap<String, String>) {
+    let _ = shared_mcp_urls_channel().0.send(Some(urls));
+}
+
+fn shared_mcp_urls_message(urls: &HashMap<String, String>) -> String {
+    serde_json::json!({
+        "type": "sharedMcpUrls",
+        "servers": urls.iter().map(|(name, url)| serde_json::json!({
+            "name": name,
+            "url": url,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// 输出投递回执的待发队列（B-5）。
+///
+/// 用 watch + 排空而非 mpsc：回执是**累计值**，中间态没有价值——同一会话连报
+/// 3 次只需发最后一次，跳过的那些什么也不丢。链路一断就自然合并，稳态下 map
+/// 被排空为空，不会像无界队列那样堆积（在一个专治无界队列的改动里留一个无界
+/// 队列实在说不过去）。
+///
+/// 不做断线重发：daemon 侧的 `acked_seq` 活在 daemon 进程里，重连后账还在；
+/// daemon 真重启了则会话本身也没了，重发反而会给新会话灌旧账。
+type OutputAckChannel = (
+    tokio::sync::watch::Sender<HashMap<String, u64>>,
+    tokio::sync::watch::Receiver<HashMap<String, u64>>,
+);
+
+fn output_ack_channel() -> &'static OutputAckChannel {
+    static CHANNEL: std::sync::OnceLock<OutputAckChannel> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(|| tokio::sync::watch::channel(HashMap::new()))
+}
+
+/// 前端经 Tauri command 调用：报告某会话已消化到的累计 endSeq。
+///
+/// **不保证送达**（daemon 可能是旧版或断线）。送不到的后果是 daemon 侧
+/// `ever_acked` 保持 false，闸门据此降级放行——退回今天的行为，不会更差。
+pub fn report_output_ack(session_id: String, processed_end_seq: u64) {
+    merge_output_ack(&output_ack_channel().0, session_id, processed_end_seq);
+}
+
+/// 合并一笔回执到给定通道。与 [`report_output_ack`] 同一段逻辑，
+/// 拆出 sender 参数只为让测试能用本地通道，不去抢进程内的静态单例。
+fn merge_output_ack(
+    sender: &tokio::sync::watch::Sender<HashMap<String, u64>>,
+    session_id: String,
+    processed_end_seq: u64,
+) {
+    sender.send_modify(|pending| {
+        let slot = pending.entry(session_id).or_insert(0);
+        // max-merge：乱序到达的小值不能把游标拽回去。
+        if processed_end_seq > *slot {
+            *slot = processed_end_seq;
+        }
+    });
+}
+
+/// 取走待发回执并清空。
+///
+/// **必须用 `send_if_modified` 而不是 `send_modify`**：后者是**无条件**通知
+/// （tokio 内部把闭包包成恒返回 `true` 的 `send_if_modified`），空 map 写回也会
+/// 把接收方的 `changed()` 重新置 ready。而调用方在 drain **之前**就
+/// `mark_unchanged()` 了，于是 drain 自己产生的这次通知没人消费——下一轮
+/// `changed()` 立刻 ready、再 drain 空 map、再通知，形成**永久自唤醒环**：
+/// 该 future 从此不再回到 Pending，把一整个 tokio worker 烧到 100% 单核。
+///
+/// 实测（0.12.8 调查，docs/93）：一次前端 ACK 就足以让循环 3 秒跑 1900 万次。
+/// 活体采样表现为 `ZwRemoveIoCompletionEx` / `ZwWaitForAlertByThreadId` 反复
+/// park/unpark，而 I/O 计数只有约 92 次/秒——**没有真实 I/O，纯调度器空转**，
+/// 且不写任何日志，所以静默烧了很久没人发现。
+fn drain_output_acks() -> HashMap<String, u64> {
+    drain_output_acks_from(&output_ack_channel().0)
+}
+
+/// 排空给定通道。与 [`drain_output_acks`] 同一段逻辑，拆出 sender 参数只为让
+/// 回归测试能用本地通道验证「空队列不通知」，不去抢进程内的静态单例。
+fn drain_output_acks_from(
+    sender: &tokio::sync::watch::Sender<HashMap<String, u64>>,
+) -> HashMap<String, u64> {
+    let mut taken = HashMap::new();
+    sender.send_if_modified(|pending| {
+        if pending.is_empty() {
+            // 空队列不产生 changed 通知——这一行就是自唤醒环的闸门。
+            return false;
+        }
+        taken = std::mem::take(pending);
+        true
+    });
+    taken
+}
+
+fn output_ack_message(acks: &HashMap<String, u64>) -> String {
+    serde_json::json!({
+        "type": "outputAck",
+        "sessions": acks
+            .iter()
+            .map(|(session_id, processed_end_seq)| serde_json::json!({
+                "sessionId": session_id,
+                "processedEndSeq": processed_end_seq,
+            }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// outbox ack（docs/86 3.1）：告知 daemon 这些身份事件已被本桌面端消费，
+/// 可从留存中移除。旧 daemon 收到未知消息静默忽略（设计内降级：留存照旧、
+/// 重放靠 `applied` 去重，行为等同 ack 之前）。
+fn identity_ack_message(keys: &[(String, String)]) -> String {
+    serde_json::json!({
+        "type": "identityAck",
+        "events": keys
+            .iter()
+            .map(|(session_id, resume_id)| serde_json::json!({
+                "sessionId": session_id,
+                "resumeId": resume_id,
+            }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
 async fn run_control_link(
     mut client_rx: watch::Receiver<Option<TerminalDaemonClient>>,
     app_handle: tauri::AppHandle,
@@ -79,6 +246,9 @@ async fn run_control_link(
     // 也不能随断线清零。
     let mut applied_identity: HashSet<(String, String)> = HashSet::new();
     let mut notifier_state = NotifierState::default();
+    // 身份事件 ack 队列：绑定任务完成后投键进来，由本 select 循环发给 daemon。
+    // 发送失败不丢语义——daemon 仍留存，下次重连补拉时按「已应用」路径重新 ack。
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
     'client: loop {
         let Some(client) = client_rx.borrow().clone() else {
             if client_rx.changed().await.is_err() {
@@ -105,7 +275,55 @@ async fn run_control_link(
                     let _connection_guard = ControlConnectionGuard::new(connected.clone());
                     debug!(daemon_addr = %client.addr(), "terminal daemon control link connected");
                     backoff = RECONNECT_MIN;
-                    replay_identity_events(&app_handle, &client, &mut applied_identity);
+                    replay_identity_events(&app_handle, &client, &mut applied_identity, &ack_tx);
+                    // 重连补发：daemon 侧 hidden 标记随旧连接清零（防旧标记压住
+                    // 新订阅），所以新连接必须把当前全集重新声明一次。
+                    let mut hidden_rx = hidden_sessions_channel().1.clone();
+                    let mut shared_mcp_urls_rx = shared_mcp_urls_channel().1.clone();
+                    let mut output_ack_rx = output_ack_channel().1.clone();
+                    output_ack_rx.mark_unchanged();
+                    // 先克隆出值再 await：watch::Ref 跨 await 会让 future 失去 Send
+                    let latest_hidden = hidden_rx.borrow_and_update().clone();
+                    if let Some(sessions) = latest_hidden {
+                        use futures_util::SinkExt;
+                        // best-effort 链路的仅有观测点：不留痕的话「daemon 没生效」
+                        // 与「app 根本没发」无法区分。失败不 break——ws.next()
+                        // 很快会看到同一个断连并走重连。
+                        match ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                hidden_sessions_message(&sessions).into(),
+                            ))
+                            .await
+                        {
+                            Ok(()) => debug!(
+                                count = sessions.len(),
+                                "hidden sessions resent on control connect"
+                            ),
+                            Err(error) => debug!(
+                                %error,
+                                "hidden sessions resend failed; reconnect will retry"
+                            ),
+                        }
+                    }
+                    let latest_shared_mcp_urls = shared_mcp_urls_rx.borrow_and_update().clone();
+                    if let Some(urls) = latest_shared_mcp_urls {
+                        use futures_util::SinkExt;
+                        match ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                shared_mcp_urls_message(&urls).into(),
+                            ))
+                            .await
+                        {
+                            Ok(()) => debug!(
+                                count = urls.len(),
+                                "shared MCP URLs resent on control connect"
+                            ),
+                            Err(error) => debug!(
+                                %error,
+                                "shared MCP URLs resend failed; reconnect will retry"
+                            ),
+                        }
+                    }
                     loop {
                         let message = tokio::select! {
                             changed = client_rx.changed() => {
@@ -113,6 +331,93 @@ async fn run_control_link(
                                     return;
                                 }
                                 continue 'client;
+                            }
+                            changed = hidden_rx.changed() => {
+                                if changed.is_ok() {
+                                    let latest = hidden_rx.borrow_and_update().clone();
+                                    if let Some(sessions) = latest {
+                                        use futures_util::SinkExt;
+                                        if ws
+                                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                                hidden_sessions_message(&sessions).into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            debug!("hidden sessions push failed; reconnecting");
+                                            break;
+                                        }
+                                        debug!(count = sessions.len(), "hidden sessions pushed");
+                                    }
+                                }
+                                continue;
+                            }
+                            changed = shared_mcp_urls_rx.changed() => {
+                                if changed.is_ok() {
+                                    let latest = shared_mcp_urls_rx.borrow_and_update().clone();
+                                    if let Some(urls) = latest {
+                                        use futures_util::SinkExt;
+                                        if ws
+                                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                                shared_mcp_urls_message(&urls).into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            debug!("shared MCP URLs push failed; reconnecting");
+                                            break;
+                                        }
+                                        debug!(count = urls.len(), "shared MCP URLs pushed");
+                                    }
+                                }
+                                continue;
+                            }
+                            changed = output_ack_rx.changed() => {
+                                if changed.is_ok() {
+                                    output_ack_rx.mark_unchanged();
+                                    let pending = drain_output_acks();
+                                    // 排空本身会再置一次 changed；下一轮 map 为空直接跳过。
+                                    if !pending.is_empty() {
+                                        use futures_util::SinkExt;
+                                        if ws
+                                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                                output_ack_message(&pending).into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            // 丢了不补发：回执是累计值，前端下一次
+                                            // 上报就把账补齐（自愈）。
+                                            debug!("output ack push failed; reconnecting");
+                                            break;
+                                        }
+                                        debug!(count = pending.len(), "output acks pushed");
+                                    }
+                                }
+                                continue;
+                            }
+                            ack = ack_rx.recv() => {
+                                if let Some(first) = ack {
+                                    let mut keys = vec![first];
+                                    while let Ok(more) = ack_rx.try_recv() {
+                                        keys.push(more);
+                                    }
+                                    use futures_util::SinkExt;
+                                    if ws
+                                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                                            identity_ack_message(&keys).into(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        // 丢了不补发：daemon 留存未删，重连补拉走
+                                        // 「已应用」路径会重新 ack（自愈）。
+                                        debug!("identity ack send failed; reconnecting");
+                                        break;
+                                    }
+                                    debug!(count = keys.len(), "identity events acked");
+                                }
+                                continue;
                             }
                             message = ws.next() => message,
                         };
@@ -132,7 +437,11 @@ async fn run_control_link(
                                 }
                             }
                             Ok(Some(ControlAction::BindResume(payload))) => {
-                                apply_resume_binding(&app_handle, payload);
+                                // 记入 applied：重连补拉时不再重复绑定同一条。
+                                if let Some(key) = identity_key(&payload) {
+                                    applied_identity.insert(key);
+                                }
+                                apply_resume_binding(&app_handle, payload, &ack_tx);
                             }
                             Ok(Some(ControlAction::Notify {
                                 event,
@@ -188,6 +497,12 @@ enum DaemonControlMessage {
     /// 启动降级告警（launch profile 回落 / codex resume 目标缺失）。
     /// 降级必须对用户可见，丢掉就等于"设置静默不生效"。
     LaunchWarning { payload: serde_json::Value },
+    /// daemon 侧补拍请求（M3b-2）：某会话照片锚点之后的 delta 超阈值，
+    /// 催前端重拍上传。best-effort：丢了 daemon 30s 周期扫描会重发。
+    CheckpointRequest {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
     /// daemon 侧 PTY 推断出的会话副作用，交给桌面已有的 notifier 执行。
     Notifier {
         event: String,
@@ -244,6 +559,12 @@ fn parse_control_event(text: &str) -> serde_json::Result<Option<ControlAction>> 
                 payload,
             }))
         }
+        DaemonControlMessage::CheckpointRequest { session_id } => {
+            Some(ControlAction::Emit(ControlEvent {
+                name: EV::TERMINAL_CHECKPOINT_REQUEST,
+                payload: serde_json::json!({ "sessionId": session_id }),
+            }))
+        }
         DaemonControlMessage::Notifier {
             event,
             session_id,
@@ -258,7 +579,12 @@ fn parse_control_event(text: &str) -> serde_json::Result<Option<ControlAction>> 
 }
 
 /// 把 resume id 直接落库，不经 WebView 门禁。
-fn apply_resume_binding(app_handle: &tauri::AppHandle, payload: serde_json::Value) {
+fn apply_resume_binding(
+    app_handle: &tauri::AppHandle,
+    payload: serde_json::Value,
+    ack_tx: &tokio::sync::mpsc::UnboundedSender<(String, String)>,
+) {
+    let key = identity_key(&payload);
     let Some(payload) = parse_resume_payload(payload) else {
         return;
     };
@@ -267,7 +593,15 @@ fn apply_resume_binding(app_handle: &tauri::AppHandle, payload: serde_json::Valu
         .inner()
         .clone();
     let handle = app_handle.clone();
-    tauri::async_runtime::spawn(crate::services::bind_resume_id(handle, service, payload));
+    let ack_tx = ack_tx.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::services::bind_resume_id(handle, service, payload).await;
+        // 绑定流程走完（含 upsert/二次窗兜底）即 ack——留存的目的只是投递保证，
+        // 落库失败的事件重放也不会有不同结果（applied 去重会拦住重复绑定）。
+        if let Some(key) = key {
+            let _ = ack_tx.send(key);
+        }
+    });
 }
 
 /// 会话副作用交给桌面自己的 notifier（与本地 PTY 模式同一实现）。
@@ -368,6 +702,7 @@ fn replay_identity_events(
     app_handle: &tauri::AppHandle,
     client: &TerminalDaemonClient,
     applied: &mut HashSet<(String, String)>,
+    ack_tx: &tokio::sync::mpsc::UnboundedSender<(String, String)>,
 ) {
     let events = match client.list_identity_events() {
         Ok(events) => events,
@@ -379,13 +714,26 @@ fn replay_identity_events(
 
     // 只重放本进程还没应用过的：daemon 的留存是累积的（会话退出后条目仍在），
     // 每次重连全量重放会变成一轮 DB 写 + 事件风暴。
+    let mut previously_applied: Vec<(String, String)> = Vec::new();
     let fresh: Vec<serde_json::Value> = events
         .into_iter()
         .filter(|payload| {
-            let key = identity_key(payload);
-            key.is_none_or(|key| applied.insert(key))
+            let Some(key) = identity_key(payload) else {
+                return true;
+            };
+            if applied.insert(key.clone()) {
+                true
+            } else {
+                previously_applied.push(key);
+                false
+            }
         })
         .collect();
+    // 已应用过但 daemon 仍留存的条目：上一轮 ack 丢了（断线/旧 daemon），
+    // 直接补 ack——这条自愈路径保证 ack 丢失不会让留存永久膨胀。
+    for key in previously_applied {
+        let _ = ack_tx.send(key);
+    }
     if fresh.is_empty() {
         return;
     }
@@ -393,8 +741,10 @@ fn replay_identity_events(
     debug!(count = fresh.len(), "replaying daemon identity events");
     // 顺序处理而非逐条 spawn：补拉是补漏，不该和正常启动抢 DB。
     let handle = app_handle.clone();
+    let ack_tx = ack_tx.clone();
     tauri::async_runtime::spawn(async move {
         for payload in fresh {
+            let key = identity_key(&payload);
             let Some(typed) = parse_resume_payload(payload) else {
                 continue;
             };
@@ -403,6 +753,9 @@ fn replay_identity_events(
                 .inner()
                 .clone();
             crate::services::bind_resume_id(handle.clone(), service, typed).await;
+            if let Some(key) = key {
+                let _ = ack_tx.send(key);
+            }
         }
     });
 }
@@ -522,6 +875,20 @@ mod tests {
         );
     }
 
+    /// 补拍请求转成 WebView 事件（前端触发 serialize + 上传）。
+    #[test]
+    fn checkpoint_request_control_message_maps_to_frontend_event() {
+        let event = parse_control_event(r#"{"type":"checkpointRequest","sessionId":"pty-3"}"#)
+            .expect("valid control message")
+            .expect("known control message");
+
+        let ControlAction::Emit(event) = event else {
+            panic!("checkpoint request stays a UI emit");
+        };
+        assert_eq!(event.name, EV::TERMINAL_CHECKPOINT_REQUEST);
+        assert_eq!(event.payload, serde_json::json!({ "sessionId": "pty-3" }));
+    }
+
     #[test]
     fn launch_warning_control_message_passes_payload_through() {
         let event = parse_control_event(
@@ -591,5 +958,59 @@ mod tests {
         assert!(parse_control_event(r#"{"type":"futureEvent"}"#)
             .expect("unknown message must still parse")
             .is_none());
+    }
+
+    /// 自唤醒环回归守卫（docs/93）。
+    ///
+    /// drain 用 `send_modify`（无条件通知）时，空 map 写回会把 `changed()` 重新置
+    /// ready，而调用方在 drain 前就 `mark_unchanged()` 了——没人消费这次通知，
+    /// 下一轮立刻 ready、再 drain 空 map、再通知，该 future 从此不回 Pending，
+    /// 烧满一整个 tokio worker（实测 3 秒 1900 万次，且不写任何日志）。
+    ///
+    /// 这条测的是「排空一个已空的队列**不得**产生 changed 通知」——把
+    /// `send_if_modified` 换回 `send_modify` 立刻失败。
+    ///
+    /// **不碰进程内的静态通道**：`output_ack_channel()` 是 `OnceLock` 单例，
+    /// 同一二进制里的测试并发跑会互相抢它（先写的值被别的测试 drain 掉，
+    /// 表现为莫名其妙的 `None`）。这里在本地建等价通道复刻同一形态，
+    /// 顺带让断言与真实实现共用 [`drain_output_acks_from`]。
+    #[tokio::test]
+    async fn draining_an_empty_queue_does_not_rewake_receivers() {
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::<String, u64>::new());
+        rx.mark_unchanged();
+
+        tx.send_modify(|pending| {
+            pending.insert("spin-guard-session".to_string(), 42);
+        });
+        assert!(rx.changed().await.is_ok(), "真实上报必须唤醒接收方");
+        rx.mark_unchanged();
+
+        let taken = drain_output_acks_from(&tx);
+        assert_eq!(taken.get("spin-guard-session"), Some(&42));
+
+        // 第一次 drain 非空，会留下一次通知——消费掉它。
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed()).await;
+        rx.mark_unchanged();
+
+        // 关键断言：队列已空，再 drain 不得再次唤醒。
+        let drained_again = drain_output_acks_from(&tx);
+        assert!(drained_again.is_empty());
+        let rewoken =
+            tokio::time::timeout(std::time::Duration::from_millis(80), rx.changed()).await;
+        assert!(
+            rewoken.is_err(),
+            "排空已空队列不得产生 changed 通知，否则形成永久自唤醒环（docs/93）"
+        );
+    }
+
+    /// max-merge 语义不能因为改了通知条件而丢：乱序到达的小值不得把游标拽回去。
+    #[test]
+    fn output_ack_keeps_max_merge_semantics() {
+        let (tx, _rx) = tokio::sync::watch::channel(HashMap::<String, u64>::new());
+        for seq in [100u64, 40, 250] {
+            merge_output_ack(&tx, "merge-session".to_string(), seq);
+        }
+        let taken = drain_output_acks_from(&tx);
+        assert_eq!(taken.get("merge-session"), Some(&250));
     }
 }

@@ -27,11 +27,21 @@ const CONTROL_CHANNEL_CAPACITY: usize = 1024;
 /// 行为退化为溢出前的现状（可能花屏），但 daemon 侧内存已有界。
 const DESYNC_MESSAGE: &str = r#"{"type":"desync"}"#;
 
-/// 单个会话镜像订阅者：有界发送端 + desync 状态。
-/// `desynced` 只在持有 subscribers 写锁时读写，无需原子类型。
+/// 单个会话镜像订阅者：有界发送端 + desync 状态 + 隐藏闸门。
+/// 这些标志只在持有 subscribers 写锁时读写，无需原子类型。
 struct SessionSubscriber {
     tx: mpsc::Sender<String>,
     desynced: bool,
+    /// 订阅方的连接标识。**hidden 必须按连接记账而不是按会话**：daemon 是
+    /// 多客户端共享的（桌面 + web + 手机），桌面把标签切后台不得掐断手机端
+    /// 正在看的同一个会话。
+    connection_id: Option<String>,
+    /// 该连接已声明本会话不可见——跳过投递（delta 照常在 ReplayBuffer 累积），
+    /// unhide 时发 desync 让它走快照重建。
+    hidden: bool,
+    /// hidden 期间是否真的丢过数据。只由 unhide 消费（重复标记 hidden 不清除），
+    /// 否则「隐藏→再隐藏」会把待补的 desync 抹掉。
+    dropped_while_hidden: bool,
 }
 
 /// 按 session 去重 + 保序的身份事件留存。
@@ -66,7 +76,22 @@ impl WsEmitter {
         *self.output_store.write() = Some(store);
     }
 
+    /// 无身份订阅（hidden 闸门对其不生效）。生产路径已全部改走
+    /// `subscribe_with_connection`；保留本入口供测试与匿名旧客户端语义。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn subscribe(&self, session_id: &str) -> mpsc::Receiver<String> {
+        self.subscribe_with_connection(session_id, None)
+    }
+
+    /// 带连接标识的订阅。hidden 闸门按连接生效，所以需要可寻址身份——
+    /// `handle_ws` 传入 per-session WS 握手里的 instanceId，它与 control 连接
+    /// 的 instanceId 同源，`set_hidden_sessions` 靠这个同源性定位到本连接的
+    /// 全部会话订阅。
+    pub fn subscribe_with_connection(
+        &self,
+        session_id: &str,
+        connection_id: Option<String>,
+    ) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
         self.subscribers
             .write()
@@ -75,9 +100,109 @@ impl WsEmitter {
             .push(SessionSubscriber {
                 tx,
                 desynced: false,
+                connection_id,
+                hidden: false,
+                dropped_while_hidden: false,
             });
         debug!(session_id, "daemon ws subscriber registered");
         rx
+    }
+
+    /// 某个连接声明「这些会话我看不见了」。
+    ///
+    /// 只影响该连接自己的投递：别的客户端（手机 / web）照常收流。
+    pub fn set_hidden_sessions(&self, connection_id: &str, hidden_sessions: &[String]) {
+        let hidden: std::collections::HashSet<&str> =
+            hidden_sessions.iter().map(|s| s.as_str()).collect();
+        let mut subscribers = self.subscribers.write();
+        for (session_id, list) in subscribers.iter_mut() {
+            let should_hide = hidden.contains(session_id.as_str());
+            for sub in list.iter_mut() {
+                if sub.connection_id.as_deref() != Some(connection_id) {
+                    continue;
+                }
+                if should_hide {
+                    sub.hidden = true;
+                } else if sub.hidden {
+                    // unhide：期间真丢过数据才需要让它重建画面。
+                    //
+                    // Codex 审查 P1：不能直接 try_send——队列满时 desync 丢失
+                    // 而标记已清，客户端永远不知道自己缺了数据。改置 desynced
+                    // 标志复用 deliver 的排空机制：下一条消息投递前会先补插
+                    // desync，插不进就继续整段跳过，直到排空。
+                    sub.hidden = false;
+                    if sub.dropped_while_hidden {
+                        sub.dropped_while_hidden = false;
+                        match sub.tx.try_send(DESYNC_MESSAGE.to_string()) {
+                            Ok(()) => {}
+                            Err(_) => sub.desynced = true,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 让某会话的所有订阅连接走一次快照重建（emit 源的 desync：Stage 4 ack
+    /// 静默看门狗、合批通道溢出）。
+    ///
+    /// 复用 desynced 闩锁语义：立即插得进就插（并顺手清掉旧闩），插不进就闩住，
+    /// `deliver` 排空后补插——desync 契约上是 MustDeliver，绝不能因队列满而丢。
+    /// 隐藏连接不插实时消息（它本来就不收流），置 `dropped_while_hidden` 走
+    /// unhide 的既有补发路径。
+    fn signal_desync(&self, session_id: &str) {
+        let mut subscribers = self.subscribers.write();
+        let Some(list) = subscribers.get_mut(session_id) else {
+            return;
+        };
+        for sub in list.iter_mut() {
+            if sub.hidden {
+                sub.dropped_while_hidden = true;
+                continue;
+            }
+            match sub.tx.try_send(DESYNC_MESSAGE.to_string()) {
+                Ok(()) => sub.desynced = false,
+                Err(_) => sub.desynced = true,
+            }
+        }
+    }
+
+    /// 连接断开：清掉它的全部 hidden 标记。
+    ///
+    /// 不清的话，重连后的新订阅会被上一条连接留下的标记压住——表现为
+    /// 「重连后永久收不到输出」，且没有任何报错。
+    pub fn clear_connection_hidden(&self, connection_id: &str) {
+        let mut subscribers = self.subscribers.write();
+        for list in subscribers.values_mut() {
+            for sub in list.iter_mut() {
+                if sub.connection_id.as_deref() == Some(connection_id) {
+                    sub.hidden = false;
+                    sub.dropped_while_hidden = false;
+                }
+            }
+        }
+    }
+
+    /// outbox ack（docs/86 3.1）：桌面端确认已消费的身份事件，从留存中移除。
+    ///
+    /// 只删「留存的 resumeSessionId 与 ack 一致」的条目——ack 在途时该会话若
+    /// 产生了更新的绑定（换 id），新事件必须存活等待下一轮 ack。app 重启后的
+    /// 全量重放风暴（缺口 G）由此消解；ack 丢失不致留存膨胀：重连补拉的
+    /// 「已应用」路径会补 ack。
+    pub fn ack_identity_events(&self, keys: &[(String, String)]) {
+        let mut store = self.identity_events.write();
+        for (session_id, resume_id) in keys {
+            let matches = store
+                .by_session
+                .get(session_id)
+                .and_then(|payload| payload.get("resumeSessionId"))
+                .and_then(Value::as_str)
+                == Some(resume_id.as_str());
+            if matches {
+                store.by_session.remove(session_id);
+                store.order.retain(|entry| entry != session_id);
+            }
+        }
     }
 
     /// 已留存的身份事件全集，供 `GET /api/sessions/identity` 返回。
@@ -162,6 +287,15 @@ impl WsEmitter {
     /// 置 desynced；为假（exit/killed 这类终止性消息）时队列满不置 desynced，
     /// 由调用方走 control 兜底。
     fn deliver(sub: &mut SessionSubscriber, msg: &str, drop_on_full: bool) -> bool {
+        // 隐藏零投递闸门（docs/78 §4）：该连接看不见这个会话时，源头就不推。
+        //
+        // **只掐可丢的输出**（drop_on_full=true 即 terminal-output）。exit /
+        // killed 这类必达事件即使在隐藏期也要送达——它们决定标签的生死，
+        // 丢了会让前端永远显示一个已经死掉的「运行中」会话。
+        if sub.hidden && drop_on_full {
+            sub.dropped_while_hidden = true;
+            return false;
+        }
         if sub.desynced {
             // 排空到有空位时先插入 desync 标记，客户端据此走 snapshot 重放；
             // 标记进不去说明队列还满着，继续整段跳过。
@@ -238,6 +372,19 @@ impl WsEmitter {
         );
     }
 
+    /// 补拍请求（M3b-2，契约表 `terminal-checkpoint-request`）：独立入口
+    /// （DedicatedApi，不经 emit，形态同 publish_notifier_event）。低频小载荷、
+    /// 可丢可重发（周期扫描会再发），正是 control 的设计用途。
+    pub(crate) fn publish_checkpoint_request(&self, session_id: &str) {
+        self.publish_control(
+            serde_json::json!({
+                "type": "checkpointRequest",
+                "sessionId": session_id,
+            })
+            .to_string(),
+        );
+    }
+
     fn persist_session_output(&self, session_id: &str) {
         let store = self.output_store.read().clone();
         if let Some(store) = store {
@@ -286,14 +433,29 @@ impl EventEmitter for WsEmitter {
                     .get("data")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default();
-                self.publish(
-                    session_id,
-                    serde_json::json!({
-                        "type": "output",
-                        "data": data,
-                    })
-                    .to_string(),
-                );
+                let mut message = serde_json::json!({
+                    "type": "output",
+                    "data": data,
+                });
+                // endSeq 透传（M3b-2）：seq 由 TerminalService 的 ReplayBuffer 记账，
+                // 缺失（轮询降级等不产 seq 的路径）时不发字段，旧客户端自然忽略。
+                if let Some(end_seq) = payload.get("endSeq").and_then(Value::as_u64) {
+                    message["endSeq"] = end_seq.into();
+                }
+                let delivered = self.publish(session_id, message.to_string());
+                if !delivered {
+                    // B-5 记账契约（terminal_service.rs 合批线程注释）：emit 返回
+                    // Err = 字节没到前端，不计 in-flight。此前这里无条件 Ok——
+                    // 隐藏闸门丢弃、无订阅者、队列满整段跳过的字节照样被记成
+                    // 在途债，而这些字节的 ACK 永远不会来，生产者暂停闸门据此
+                    // 把 reader 限速成每个 failsafe 周期放一轮（后台标签里的
+                    // agent 被 PTY 内核缓冲写阻塞）。丢弃本身各有既定补救
+                    // （unhide 补发 desync / desynced 闩锁 → 快照重建），唯独
+                    // 记账必须诚实：没发出去就不能算 sent。
+                    anyhow::bail!(
+                        "terminal-output dropped before any subscriber (hidden/none/full)"
+                    );
+                }
             }
             "terminal-exit" => {
                 let exit_code = payload
@@ -353,6 +515,15 @@ impl EventEmitter for WsEmitter {
                 }
                 self.drop_session_subscribers(session_id);
             }
+            EV::TERMINAL_DESYNC => {
+                // reader 线程有两处经 emit 发 desync：Stage 4 ack 静默看门狗
+                // （terminal_service.rs park_if_paused == Stalled 分支）与合批
+                // 通道满整段丢弃（同文件 try_send Full 分支）。0.12.7 落地时
+                // 没有本分支，两处都掉进 `_ => {}` 静默丢失——docs/45 形态的
+                // 边界断裂；契约表当时把本事件标成 EmitterGenerated，穷举守卫
+                // 因此跳过了它（现已改 Emit，守卫从此接管）。
+                self.signal_desync(session_id);
+            }
             EV::TERMINAL_RESUME_ID_DETECTED => {
                 self.retain_identity_event(session_id, &payload);
                 // daemon 模式下 PTY 活在本进程，claude 发号与 codex OSC 捕获都在这里
@@ -377,6 +548,279 @@ impl EventEmitter for WsEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cc_panes_core::services::boundary_events::{BoundaryChannel, EventOrigin, BOUNDARY_EVENTS};
+
+    /// **契约守卫**：表里每个事件都必须真的被投递出去。
+    ///
+    /// 这条测试存在的理由是 docs/45 那类事故：resume id 事件掉进 `emit` 的
+    /// `_ => {}`，跨进程静默丢失，表现为「功能还在、就是没数据」，且不可自愈。
+    /// 逐事件正例测试挡不住这个——新加的事件没人给它写正例。
+    ///
+    /// 做法：对表中每个事件真跑一次 emit，断言至少有一条消息落到某个通道。
+    /// 落进 `_ => {}` 的事件不会产生任何投递，这里就会挂。
+    #[test]
+    fn every_boundary_event_has_a_non_default_branch() {
+        for event in BOUNDARY_EVENTS {
+            // 只有经 emit 进来的事件才可能落进 `_ => {}`。emitter 自生成的
+            // desync 与独立入口的 notifier 各有自己的测试。
+            if event.origin != EventOrigin::Emit {
+                continue;
+            }
+
+            let emitter = WsEmitter::new();
+            let mut session_rx = emitter.subscribe("guard-session");
+            let mut control_rx = emitter.subscribe_control();
+
+            emitter
+                .emit(
+                    event.name,
+                    serde_json::json!({
+                        "sessionId": "guard-session",
+                        "data": "x",
+                        "exitCode": 0,
+                        "resumeId": "r-1",
+                        "message": "m",
+                    }),
+                )
+                .expect("boundary event should be accepted");
+
+            let delivered_session = session_rx.try_recv().is_ok();
+            let delivered_control = control_rx.try_recv().is_ok();
+
+            assert!(
+                delivered_session || delivered_control,
+                "事件 `{}` 没有任何投递——它多半落进了 emit 的 `_ => {{}}`。
+                 契约表登记了它必须跨界（通道 {:?}），请在 emit 里补分支；
+                 若它确实不该跨界，请从 boundary_events.rs 的表里删掉。",
+                event.name,
+                event.channel,
+            );
+
+            // 通道也要对得上：control 类事件跑到 session WS 上，多客户端场景
+            // 下会因订阅者不存在而丢失。
+            match event.channel {
+                BoundaryChannel::Control => assert!(
+                    delivered_control,
+                    "事件 `{}` 契约上走 control，实际没投到 control",
+                    event.name
+                ),
+                BoundaryChannel::SessionWs => assert!(
+                    delivered_session,
+                    "事件 `{}` 契约上走 per-session WS，实际没投到",
+                    event.name
+                ),
+                // 兜底类：优先 session，投不进才 control。有订阅者时应落 session。
+                BoundaryChannel::SessionWsWithControlFallback => assert!(
+                    delivered_session,
+                    "事件 `{}` 有订阅者时应落 per-session WS",
+                    event.name
+                ),
+            }
+        }
+    }
+
+    // ===== 隐藏零投递闸门 =====
+
+    #[test]
+    fn hidden_connection_stops_receiving_output_but_others_keep_streaming() {
+        let emitter = WsEmitter::new();
+        let mut desktop = emitter.subscribe_with_connection("s1", Some("ctl-desktop".into()));
+        let mut mobile = emitter.subscribe_with_connection("s1", Some("ctl-mobile".into()));
+
+        // 桌面把这个标签切到后台
+        emitter.set_hidden_sessions("ctl-desktop", &["s1".to_string()]);
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "s1", "data": "hello" }),
+            )
+            .expect("terminal output should be accepted");
+
+        assert!(
+            desktop.try_recv().is_err(),
+            "隐藏的连接不该收到输出（源头断流）"
+        );
+        assert!(
+            mobile.try_recv().is_ok(),
+            "**别的客户端必须照常收流**——daemon 是多客户端共享的，             桌面切后台不能掐断手机端正在看的同一个会话"
+        );
+    }
+
+    #[test]
+    fn unhide_sends_desync_when_data_was_actually_dropped() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        // 唯一订阅者隐藏 → 没有任何投递 → emit 必须 Err（B-5：不计 in-flight）。
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "s1", "data": "missed" }),
+            )
+            .expect_err("hidden-only drop must report undelivered");
+        emitter.set_hidden_sessions("ctl-1", &[]);
+
+        let msg = rx.try_recv().expect("unhide 后应收到 desync");
+        assert!(msg.contains("desync"), "期望 desync，实得 {msg}");
+    }
+
+    #[test]
+    fn unhide_without_dropped_data_does_not_send_desync() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        // 隐藏期间没有任何输出 → 画面没缺口 → 不该让客户端白重建一次
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter.set_hidden_sessions("ctl-1", &[]);
+
+        assert!(rx.try_recv().is_err(), "没丢数据就不该发 desync");
+    }
+
+    #[test]
+    fn re_hiding_does_not_clear_pending_drop_marker() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "s1", "data": "missed" }),
+            )
+            .expect_err("hidden-only drop must report undelivered");
+        // 隐藏 → 再次声明隐藏（前端重复上报）：待补的 desync 不能被抹掉
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter.set_hidden_sessions("ctl-1", &[]);
+
+        let msg = rx.try_recv().expect("重复标记隐藏后，unhide 仍应补 desync");
+        assert!(msg.contains("desync"));
+    }
+
+    #[test]
+    fn exit_still_delivered_while_hidden() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter
+            .emit(
+                EV::TERMINAL_EXIT,
+                serde_json::json!({ "sessionId": "s1", "exitCode": 0 }),
+            )
+            .expect("terminal exit should be accepted");
+
+        // 闸门只掐可丢的输出。exit 决定标签生死，丢了会让前端永远显示
+        // 一个已经死掉的「运行中」会话。
+        let msg = rx.try_recv().expect("exit 在隐藏期也必须送达");
+        assert!(msg.contains("exit"), "期望 exit，实得 {msg}");
+    }
+
+    #[test]
+    fn clearing_connection_releases_hidden_marks() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter.clear_connection_hidden("ctl-1");
+
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "s1", "data": "after-reconnect" }),
+            )
+            .expect("terminal output after reconnect should be accepted");
+
+        // 不清的话重连后的新订阅会被旧标记压住 → 永久收不到输出且零报错
+        assert!(rx.try_recv().is_ok(), "连接清理后应恢复投递");
+    }
+
+    #[test]
+    fn hidden_marks_are_per_connection_not_per_session() {
+        let emitter = WsEmitter::new();
+        let mut a = emitter.subscribe_with_connection("s1", Some("ctl-a".into()));
+        let mut b = emitter.subscribe_with_connection("s2", Some("ctl-a".into()));
+        let mut c = emitter.subscribe_with_connection("s1", Some("ctl-b".into()));
+
+        // 同一连接只隐藏 s1
+        emitter.set_hidden_sessions("ctl-a", &["s1".to_string()]);
+        for sid in ["s1", "s2"] {
+            emitter
+                .emit(
+                    EV::TERMINAL_OUTPUT,
+                    serde_json::json!({ "sessionId": sid, "data": "x" }),
+                )
+                .expect("per-connection terminal output should be accepted");
+        }
+
+        assert!(a.try_recv().is_err(), "ctl-a 的 s1 应断流");
+        assert!(b.try_recv().is_ok(), "ctl-a 的 s2 不受影响");
+        assert!(c.try_recv().is_ok(), "ctl-b 的 s1 不受影响");
+    }
+
+    /// endSeq 必须透传到 per-session WS 输出帧；缺失时不发字段（旧路径兼容）。
+    #[test]
+    fn output_end_seq_is_forwarded_when_present_and_omitted_when_absent() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe("session-1");
+
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "session-1", "data": "x", "endSeq": 42 }),
+            )
+            .expect("output emit with seq");
+        emitter
+            .emit(
+                EV::TERMINAL_OUTPUT,
+                serde_json::json!({ "sessionId": "session-1", "data": "y" }),
+            )
+            .expect("output emit without seq");
+
+        let with_seq: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("seq message")).expect("json");
+        assert_eq!(
+            with_seq,
+            serde_json::json!({"type":"output","data":"x","endSeq":42})
+        );
+        let without_seq: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("no-seq message")).expect("json");
+        assert_eq!(without_seq, serde_json::json!({"type":"output","data":"y"}));
+    }
+
+    /// 补拍请求走 control 的独立入口（DedicatedApi），同样不能静默丢。
+    #[test]
+    fn checkpoint_request_reaches_control_channel() {
+        let emitter = WsEmitter::new();
+        let mut control = emitter.subscribe_control();
+        let mut session = emitter.subscribe("session-1");
+
+        emitter.publish_checkpoint_request("session-1");
+
+        let message = control.try_recv().expect("control message");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&message).expect("json"),
+            serde_json::json!({ "type": "checkpointRequest", "sessionId": "session-1" })
+        );
+        assert!(
+            session.try_recv().is_err(),
+            "checkpoint request must not enter the per-session mirror stream"
+        );
+    }
+
+    /// notifier 走独立入口，同样不能静默丢。
+    #[test]
+    fn notifier_events_reach_control_channel() {
+        let emitter = WsEmitter::new();
+        let mut control_rx = emitter.subscribe_control();
+
+        emitter.publish_notifier_event("waitingInput", "session-1", None);
+
+        assert!(
+            control_rx.try_recv().is_ok(),
+            "notifier 事件没到 control 通道"
+        );
+    }
 
     #[test]
     fn publishes_terminal_output_and_exit_to_session_subscribers() {
@@ -505,6 +949,50 @@ mod tests {
         assert_eq!(snapshot[0]["resumeSessionId"], "resume-2");
     }
 
+    /// outbox ack：ack 一致的条目移除；ack 在途时换了 id 的会话必须存活。
+    #[test]
+    fn identity_ack_removes_matching_and_keeps_newer_binding() {
+        let emitter = WsEmitter::new();
+        for (session, resume) in [("session-1", "resume-1"), ("session-2", "resume-2")] {
+            emitter
+                .emit(
+                    EV::TERMINAL_RESUME_ID_DETECTED,
+                    serde_json::json!({
+                        "sessionId": session,
+                        "resumeSessionId": resume,
+                        "source": "issued",
+                    }),
+                )
+                .expect("resume emit");
+        }
+
+        // session-2 在 ack 发出后又换了 id（更新的绑定），旧 ack 不得删掉它。
+        emitter
+            .emit(
+                EV::TERMINAL_RESUME_ID_DETECTED,
+                serde_json::json!({
+                    "sessionId": "session-2",
+                    "resumeSessionId": "resume-2-newer",
+                    "source": "issued",
+                }),
+            )
+            .expect("resume emit");
+
+        emitter.ack_identity_events(&[
+            ("session-1".to_string(), "resume-1".to_string()),
+            ("session-2".to_string(), "resume-2".to_string()),
+        ]);
+
+        let snapshot = emitter.identity_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0]["sessionId"], "session-2");
+        assert_eq!(snapshot[0]["resumeSessionId"], "resume-2-newer");
+
+        // 未知键的 ack 是 no-op（自愈路径可能重复 ack）。
+        emitter.ack_identity_events(&[("session-9".to_string(), "resume-9".to_string())]);
+        assert_eq!(emitter.identity_snapshot().len(), 1);
+    }
+
     #[test]
     fn identity_events_are_bounded() {
         let emitter = WsEmitter::new();
@@ -613,13 +1101,130 @@ mod tests {
         );
     }
 
+    /// 不断言 emit 结果：B-5 记账诚实化后，未投出去的输出（隐藏/无订阅者/
+    /// 队列满）emit 返回 Err 是**正确行为**。各测试自行断言收到了什么。
     fn emit_output(emitter: &WsEmitter, session_id: &str, data: &str) {
+        let _ = emitter.emit(
+            EV::TERMINAL_OUTPUT,
+            serde_json::json!({ "sessionId": session_id, "data": data }),
+        );
+    }
+
+    /// **B-1 根因回归**：投递失败必须对上游可见。此前 emit 对 terminal-output
+    /// 无条件 Ok，合批线程照记 in-flight，而被丢字节的 ACK 永不会来——
+    /// 「看过一眼再隐藏」的会话水位单调涨过 HIGH，生产者暂停闸门把 reader
+    /// 限速成每个 failsafe 周期放一轮，后台 agent 被 PTY 内核缓冲写阻塞。
+    #[test]
+    fn undelivered_output_returns_err_so_flow_accounting_skips_it() {
+        // 无订阅者：Err。
+        let emitter = WsEmitter::new();
+        assert!(
+            emitter
+                .emit(
+                    EV::TERMINAL_OUTPUT,
+                    serde_json::json!({ "sessionId": "nobody", "data": "x" }),
+                )
+                .is_err(),
+            "无订阅者的输出没发出去，不能报成已发送"
+        );
+
+        // 唯一订阅者隐藏：Err（数据留在 ReplayBuffer，unhide 走 desync 重建）。
+        let mut hidden_rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        assert!(
+            emitter
+                .emit(
+                    EV::TERMINAL_OUTPUT,
+                    serde_json::json!({ "sessionId": "s1", "data": "x" }),
+                )
+                .is_err(),
+            "隐藏闸门丢弃的输出不能报成已发送"
+        );
+        assert!(hidden_rx.try_recv().is_err());
+
+        // 任一连接收下即 Ok（手机可见 + 桌面隐藏的多客户端场景）。
+        let mut visible_rx = emitter.subscribe_with_connection("s1", Some("ctl-2".into()));
+        assert!(
+            emitter
+                .emit(
+                    EV::TERMINAL_OUTPUT,
+                    serde_json::json!({ "sessionId": "s1", "data": "y" }),
+                )
+                .is_ok(),
+            "至少一个连接收下就算已发送（该连接会 ACK）"
+        );
+        assert!(visible_rx.try_recv().is_ok());
+    }
+
+    /// **B-1 伴生回归（docs/45 形态）**：reader 线程经 emit 发的 desync
+    /// （Stage 4 ack 静默看门狗、合批通道溢出）必须真的到达订阅者——
+    /// 0.12.7 时它落在 `_ => {}`，daemon 模式下两处补救全部静默失效。
+    #[test]
+    fn desync_emit_reaches_session_subscribers() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe("s1");
+
         emitter
             .emit(
-                EV::TERMINAL_OUTPUT,
-                serde_json::json!({ "sessionId": session_id, "data": data }),
+                EV::TERMINAL_DESYNC,
+                serde_json::json!({ "sessionId": "s1" }),
             )
-            .expect("output emit");
+            .expect("desync emit");
+
+        let msg = rx.try_recv().expect("desync 必须送达");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&msg).expect("json"),
+            serde_json::json!({"type":"desync"})
+        );
+    }
+
+    /// desync 是 MustDeliver：队列满时不能丢，闩住 desynced 由排空机制补插。
+    #[test]
+    fn desync_emit_latches_when_queue_full_and_arrives_after_drain() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe("s1");
+
+        for index in 0..SESSION_CHANNEL_CAPACITY {
+            emit_output(&emitter, "s1", &format!("chunk-{index}"));
+        }
+        emitter
+            .emit(
+                EV::TERMINAL_DESYNC,
+                serde_json::json!({ "sessionId": "s1" }),
+            )
+            .expect("desync emit");
+
+        // 排空积压后，下一条输出投递前必须先补插 desync。
+        let mut drained = 0;
+        while drained < SESSION_CHANNEL_CAPACITY && rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        emit_output(&emitter, "s1", "after-drain");
+        let first = rx.try_recv().expect("marker");
+        assert!(first.contains("\"desync\""), "期望 desync，实得 {first}");
+        let second = rx.try_recv().expect("resumed output");
+        assert!(second.contains("after-drain"));
+    }
+
+    /// 隐藏连接收到 emit 源的 desync：不插实时消息（它不收流），
+    /// 走 unhide 的既有补发路径。
+    #[test]
+    fn desync_emit_marks_hidden_connection_for_unhide_replay() {
+        let emitter = WsEmitter::new();
+        let mut rx = emitter.subscribe_with_connection("s1", Some("ctl-1".into()));
+
+        emitter.set_hidden_sessions("ctl-1", &["s1".to_string()]);
+        emitter
+            .emit(
+                EV::TERMINAL_DESYNC,
+                serde_json::json!({ "sessionId": "s1" }),
+            )
+            .expect("desync emit");
+        assert!(rx.try_recv().is_err(), "隐藏期不该收到任何实时消息");
+
+        emitter.set_hidden_sessions("ctl-1", &[]);
+        let msg = rx.try_recv().expect("unhide 后必须补发 desync");
+        assert!(msg.contains("\"desync\""));
     }
 
     /// 队列溢出必须不阻塞、不无界堆积；排空后第一条新消息前插入 desync 标记，

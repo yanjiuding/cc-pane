@@ -11,6 +11,7 @@ import {
   Maximize2,
   PanelsTopLeft,
   RefreshCw,
+  RotateCcw,
   TextSelect,
 } from "lucide-react";
 import {
@@ -25,8 +26,11 @@ interface TerminalContextMenuProps {
   children: ReactNode;
   /**
    * false 时直接渲染 children 不挂菜单。
-   * macOS 上终端区域有原生菜单拦截器（TerminalView 的 native-menu blockers），
-   * 右键事件在捕获阶段就被吃掉，挂了菜单也弹不出来，索性不挂。
+   *
+   * 历史：macOS 上曾因 TerminalView 的 native-menu blocker 在捕获阶段
+   * stopImmediatePropagation 掉 contextmenu，挂了菜单也弹不出来，故当时传 `!IS_MAC`
+   * 直接不挂——副作用是 mac 右键完全没有菜单。blocker 现已对 contextmenu 放行
+   * （只保留 preventDefault 压制原生菜单），**全平台都应启用**，调用方无需再传此项。
    */
   enabled?: boolean;
   getSelection: () => string;
@@ -39,6 +43,12 @@ interface TerminalContextMenuProps {
   onFitAllTerminals: () => void;
   /** 刷新显示：清字形图集 + 强制 refit + 重绘，修花屏/变形/未铺满。 */
   onRefreshTerminal: () => void;
+  /**
+   * 重置缓冲区：xterm.reset()（连 scrollback 一起清）+ SIGWINCH 让 CLI 整屏重绘，
+   * 修「刷新显示」救不了的 buffer 级错乱（docs/73 A 类）。破坏性操作，handler 内有确认。
+   * 未提供时（镜像/只读视图无权驱动 PTY，重置只会得到空屏）不渲染该菜单项。
+   */
+  onResetBuffer?: () => void;
   onClearBuffer: () => void;
   onCopyBuffer: () => void;
   onExportBuffer: () => void;
@@ -59,6 +69,7 @@ export default function TerminalContextMenu({
   onFitTerminal,
   onFitAllTerminals,
   onRefreshTerminal,
+  onResetBuffer,
   onClearBuffer,
   onCopyBuffer,
   onExportBuffer,
@@ -104,6 +115,11 @@ export default function TerminalContextMenu({
         <ContextMenuItem onSelect={onRefreshTerminal}>
           <RefreshCw /> {t("terminalRefresh")}
         </ContextMenuItem>
+        {onResetBuffer && (
+          <ContextMenuItem onSelect={onResetBuffer}>
+            <RotateCcw /> {t("terminalResetBuffer")}
+          </ContextMenuItem>
+        )}
         <ContextMenuItem onSelect={onClearBuffer}>
           <Eraser /> {t("terminalClearBuffer")}
         </ContextMenuItem>

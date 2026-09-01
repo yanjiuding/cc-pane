@@ -9,6 +9,7 @@ import { useBrowserWebviewOverlayStore } from "@/stores/useBrowserWebviewOverlay
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserService } from "@/services/browserService";
 import BrowserTabContent from "./BrowserTabContent";
+import { useTabViewStateStore } from "@/stores/useTabViewStateStore";
 
 let pageLoadHandler: ((event: { tabId: string; url: string; loading: boolean }) => void) | null = null;
 let titleHandler: ((event: { tabId: string; title: string }) => void) | null = null;
@@ -35,7 +36,7 @@ vi.mock("@/services/browserService", () => ({
   },
 }));
 
-function makeBrowserTab(): Tab {
+function makeBrowserTab(browserUrl = "http://localhost:5173/"): Tab {
   return {
     id: "browser-tab-1",
     title: "Preview",
@@ -43,18 +44,18 @@ function makeBrowserTab(): Tab {
     projectId: "",
     projectPath: "",
     sessionId: null,
-    browserUrl: "http://localhost:5173/",
+    browserUrl,
   };
 }
 
-function renderBrowser(options: { isVisible?: boolean; isActive?: boolean } = {}) {
+function renderBrowser(options: { visibility?: "active" | "visible" | "hidden" } = {}) {
+  // 可见性走单源：browser 组件自己按 tab.id 订阅 primary 视图
+  useTabViewStateStore
+    .getState()
+    .reportView("browser-tab-1", "primary", options.visibility ?? "active");
   return render(
     <TooltipProvider>
-      <BrowserTabContent
-        tab={makeBrowserTab()}
-        isVisible={options.isVisible ?? true}
-        isActive={options.isActive ?? true}
-      />
+      <BrowserTabContent tab={makeBrowserTab()} />
     </TooltipProvider>,
   );
 }
@@ -95,6 +96,55 @@ describe("BrowserTabContent", () => {
 
     view.unmount();
     expect(browserService.close).toHaveBeenCalledWith("browser-tab-1");
+  });
+
+  it("shows a localized prompt when the browser rejects a protocol", async () => {
+    const originalLanguage = i18n.language;
+    // Persistent rejection (not `Once`): if the environment ever triggers a
+    // second create, a one-shot rejection would be consumed and the retry
+    // would silently succeed, hiding the error overlay this test asserts on.
+    vi.mocked(browserService.create).mockRejectedValue(
+      new Error("unsupported browser URL scheme: file"),
+    );
+    try {
+      // Pin the language instead of trusting the runner's ambient default —
+      // CI and local machines resolve different navigator languages.
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+      renderBrowser();
+
+      // Webview creation is deferred via setTimeout(0); anchor the async
+      // chain on the create call before asserting on its rejection UI.
+      await waitFor(() => expect(browserService.create).toHaveBeenCalled());
+      expect(
+        await screen.findByText(
+          i18n.t("browserUnsupportedProtocol", { ns: "panes" }),
+          undefined,
+          { timeout: 5000 },
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("unsupported browser URL scheme: file"))
+        .not.toBeInTheDocument();
+
+      await act(async () => {
+        await i18n.changeLanguage("zh-CN");
+      });
+      // The re-render after a language change commits asynchronously; a
+      // synchronous getByText races it.
+      await waitFor(() => {
+        expect(screen.getByText(i18n.t("browserUnsupportedProtocol", { ns: "panes" })))
+          .toBeInTheDocument();
+      });
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage(originalLanguage);
+      });
+      // restoreAllMocks does not touch factory vi.fn()s — put the default
+      // resolve back so the persistent rejection cannot leak into later tests.
+      vi.mocked(browserService.create).mockReset();
+      vi.mocked(browserService.create).mockResolvedValue(undefined);
+    }
   });
 
   it("normalizes address input and exposes back, forward, refresh and devtools controls", async () => {
@@ -160,5 +210,66 @@ describe("BrowserTabContent", () => {
     await waitFor(() => {
       expect(browserService.setVisible).toHaveBeenCalledWith("browser-tab-1", true, false);
     });
+  });
+
+  // dsh 标签的 URL 是进程重启后 OS 重新分配的端口，由 DshTabContent 回填。
+  // 没人会去调 navigate()（那条路只有地址栏走），所以创建 effect 必须认
+  // 「URL 变了」这件事——否则 webview 永远停在上一个死端口上。
+  it("re-points the existing webview when the url is replaced externally", async () => {
+    useTabViewStateStore.getState().reportView("browser-tab-1", "primary", "active");
+    const view = render(
+      <TooltipProvider>
+        <BrowserTabContent tab={makeBrowserTab("http://127.0.0.1:53157/")} />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => expect(browserService.create).toHaveBeenCalledWith(
+      "browser-tab-1",
+      "http://127.0.0.1:53157/",
+      expect.anything(),
+      true,
+    ));
+
+    // dsh 实例重启，端口换了
+    view.rerender(
+      <TooltipProvider>
+        <BrowserTabContent tab={makeBrowserTab("http://127.0.0.1:51819/")} />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => expect(browserService.create).toHaveBeenCalledWith(
+      "browser-tab-1",
+      "http://127.0.0.1:51819/",
+      expect.anything(),
+      true,
+    ));
+  });
+
+  // 页面自身的导航（用户点链接）会把新 URL 回填进 store。那不是「外部换 URL」，
+  // 不得触发重新导航——否则用户点一下链接就被弹回原页。
+  it("does not re-navigate when the page itself navigated", async () => {
+    useTabViewStateStore.getState().reportView("browser-tab-1", "primary", "active");
+    const view = render(
+      <TooltipProvider>
+        <BrowserTabContent tab={makeBrowserTab("http://localhost:5173/")} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(browserService.create).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      pageLoadHandler?.({
+        tabId: "browser-tab-1",
+        url: "http://localhost:5173/docs",
+        loading: false,
+      });
+    });
+    view.rerender(
+      <TooltipProvider>
+        <BrowserTabContent tab={makeBrowserTab("http://localhost:5173/docs")} />
+      </TooltipProvider>,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(browserService.create).toHaveBeenCalledTimes(1);
   });
 });

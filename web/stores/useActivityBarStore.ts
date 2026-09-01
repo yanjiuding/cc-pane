@@ -2,9 +2,16 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
 export type ActivityView = "explorer" | "sessions" | "files" | "ssh" | "process" | "orchestration";
-export type AppViewMode = "home" | "panes" | "todo" | "selfchat" | "files" | "providers" | "resources" | "orchestration";
-/** 资源中心内部的三个 tab；提到 store 只为支持深链（如功能提示的「试试看」直达 Skills）。 */
-export type ResourcesTab = "providers" | "skills" | "mcp";
+export type AppViewMode =
+  | "home"
+  | "panes"
+  | "todo"
+  | "selfchat"
+  | "files"
+  | "providers"
+  | "imageGen"
+  | "videoGen"
+  | "orchestration";
 
 interface ActivityBarState {
   activeView: ActivityView;
@@ -13,9 +20,6 @@ interface ActivityBarState {
   activityBarVisible: boolean;
   appViewMode: AppViewMode;
   orchestrationOverlayOpen: boolean;
-  resourcesTab: ResourcesTab;
-
-  setResourcesTab: (tab: ResourcesTab) => void;
   toggleView: (view: ActivityView) => void;
   setSidebarVisible: (visible: boolean) => void;
   toggleSidebar: () => void;
@@ -28,7 +32,9 @@ interface ActivityBarState {
   toggleFilesMode: () => void;
   toggleHomeMode: () => void;
   toggleProvidersMode: () => void;
-  toggleResourcesMode: () => void;
+  toggleMediaMode: () => void;
+  toggleImageGenMode: () => void;
+  toggleVideoGenMode: () => void;
 }
 
 export const useActivityBarStore = create<ActivityBarState>()(
@@ -39,9 +45,6 @@ export const useActivityBarStore = create<ActivityBarState>()(
       activityBarVisible: true,
       appViewMode: "home",
       orchestrationOverlayOpen: false,
-      resourcesTab: "providers",
-
-      setResourcesTab: (resourcesTab: ResourcesTab) => set({ resourcesTab }),
 
       toggleView: (view: ActivityView) => {
         const state = get();
@@ -126,10 +129,18 @@ export const useActivityBarStore = create<ActivityBarState>()(
         })),
 
       toggleTodoMode: () =>
-        set((s) => ({
-          appViewMode: s.appViewMode === "todo" ? "panes" : "todo",
-          orchestrationOverlayOpen: false,
-        })),
+        set((s) =>
+          s.appViewMode === "todo"
+            ? {
+                sidebarVisible: !s.sidebarVisible,
+                orchestrationOverlayOpen: false,
+              }
+            : {
+                appViewMode: "todo",
+                sidebarVisible: true,
+                orchestrationOverlayOpen: false,
+              },
+        ),
 
       toggleSelfChatMode: () =>
         set((s) => ({
@@ -149,11 +160,34 @@ export const useActivityBarStore = create<ActivityBarState>()(
           orchestrationOverlayOpen: false,
         })),
 
-      toggleResourcesMode: () =>
+      toggleMediaMode: () =>
         set((s) => ({
-          appViewMode: s.appViewMode === "resources" ? "panes" : "resources",
+          appViewMode: s.appViewMode === "imageGen" || s.appViewMode === "videoGen" ? "panes" : "imageGen",
+          sidebarVisible: s.appViewMode === "imageGen" || s.appViewMode === "videoGen",
           orchestrationOverlayOpen: false,
         })),
+
+      toggleImageGenMode: () =>
+        set((s) => {
+          const leavingMedia = s.appViewMode === "imageGen";
+          return {
+            appViewMode: leavingMedia ? "panes" : "imageGen",
+            // The media workspace owns its configuration sidebar. Restore the
+            // regular sidebar only when returning to the terminal surface.
+            sidebarVisible: leavingMedia,
+            orchestrationOverlayOpen: false,
+          };
+        }),
+
+      toggleVideoGenMode: () =>
+        set((s) => {
+          const leavingMedia = s.appViewMode === "videoGen";
+          return {
+            appViewMode: leavingMedia ? "panes" : "videoGen",
+            sidebarVisible: leavingMedia,
+            orchestrationOverlayOpen: false,
+          };
+        }),
 
       toggleFilesMode: () =>
         set((s) => {

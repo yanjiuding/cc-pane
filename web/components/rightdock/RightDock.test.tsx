@@ -13,6 +13,7 @@ import {
 import { useWorkspacesStore } from "@/stores/useWorkspacesStore";
 import { useAiPanelStore } from "@/stores/useAiPanelStore";
 import { useOrchestratorStore } from "@/stores/useOrchestratorStore";
+import { useSshRemoteFilesStore } from "@/stores/useSshRemoteFilesStore";
 import type { OpenTerminalOptions, Workspace } from "@/types";
 import RightDock from "./RightDock";
 
@@ -57,6 +58,10 @@ vi.mock("@/components/sidebar/SshMachinesView", () => ({
   ),
 }));
 
+vi.mock("./SshRemoteFilesView", () => ({
+  default: () => <div data-testid="right-dock-ssh-files">Remote files</div>,
+}));
+
 vi.mock("@/components/aipanel/AiPanelView", () => ({
   default: () => <div data-testid="right-dock-ai-panel">AI Panel</div>,
 }));
@@ -64,6 +69,12 @@ vi.mock("@/components/aipanel/AiPanelView", () => ({
 vi.mock("./SessionHistoryView", () => ({
   default: ({ project }: { project: { id: string } | null }) => (
     <div data-testid="right-dock-session-history">{project?.id}</div>
+  ),
+}));
+
+vi.mock("@/components/sidebar/OrchestratorView", () => ({
+  default: ({ compact }: { compact?: boolean }) => (
+    <div data-testid="right-dock-orchestration">{compact ? "compact orchestration" : "orchestration"}</div>
   ),
 }));
 
@@ -98,6 +109,7 @@ describe("RightDock", () => {
     useModulePrefsStore.setState({ preferences: createDefaultModulePreferences() });
     useAiPanelStore.setState({ panels: [], activePanelId: null, unreadPanelIds: [] });
     useOrchestratorStore.setState({ bindings: [] });
+    useSshRemoteFilesStore.getState().clear();
     useWorkspacesStore.setState({
       workspaces: [workspace],
       expandedWorkspaceId: workspace.id,
@@ -160,6 +172,19 @@ describe("RightDock", () => {
     expect(screen.getByTestId("right-dock-git")).not.toBeVisible();
   });
 
+  it("shows a remote files tab for the selected SSH machine", () => {
+    useSshRemoteFilesStore.getState().openMachine("m-1", "/srv/app");
+    useRightDockStore.setState({ activeView: "sshFiles" });
+
+    renderDock();
+
+    expect(screen.getByRole("tab", { name: /Remote Files|远程文件/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("right-dock-ssh-files")).toBeInTheDocument();
+  });
+
   it("折叠时不再渲染面板或常驻图标条", () => {
     useRightDockStore.setState({ visible: false, activeView: "git" });
 
@@ -189,16 +214,14 @@ describe("RightDock", () => {
 
   it("只为启用且位于右坞的模块注册扩展 tab", () => {
     useModulePrefsStore.getState().setPosition("ssh", "rightDock");
-    useModulePrefsStore.getState().setPosition("resources", "rightDock");
     useModulePrefsStore.getState().setPosition("todo", "hidden");
     useModulePrefsStore.getState().setEnabled("orchestration", false);
 
     renderDock();
 
     expect(screen.getByRole("tab", { name: "SSH 机器" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "资源中心" })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "TodoList" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "任务编排" })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "任务编排" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "AI 面板" })).toBeInTheDocument();
   });
 
@@ -225,6 +248,17 @@ describe("RightDock", () => {
     expect(screen.getByTestId("right-dock-session-history")).toHaveTextContent("project-1");
   });
 
+  it("renders task orchestration as a compact right dock view", async () => {
+    const user = userEvent.setup();
+    renderDock();
+
+    const orchestrationTab = screen.getByRole("tab", { name: "任务编排" });
+    await user.click(orchestrationTab);
+
+    expect(useRightDockStore.getState().activeView).toBe("orchestration");
+    expect(screen.getByTestId("right-dock-orchestration")).toHaveTextContent("compact orchestration");
+  });
+
   it("SSH tab 驻留坞内并复用终端打开回调", async () => {
     const user = userEvent.setup();
     const onOpenTerminal = vi.fn();
@@ -241,19 +275,6 @@ describe("RightDock", () => {
     expect(onOpenTerminal).toHaveBeenCalledWith(expect.objectContaining({
       path: "ssh://host/project",
     }));
-  });
-
-  it("非驻留模块 tab 按下即打开原全屏形态且不抢占当前 tab", async () => {
-    const user = userEvent.setup();
-    useModulePrefsStore.getState().setPosition("resources", "rightDock");
-    renderDock();
-
-    const resourcesTab = screen.getByRole("tab", { name: "资源中心" });
-    await user.click(resourcesTab);
-
-    expect(useActivityBarStore.getState().appViewMode).toBe("resources");
-    expect(useRightDockStore.getState().activeView).toBe("git");
-    expect(resourcesTab).toHaveAttribute("aria-selected", "false");
   });
 
   it("双击拖柄可折叠", () => {
@@ -281,5 +302,18 @@ describe("RightDock", () => {
 
     fireEvent.pointerUp(document);
     expect(useRightDockStore.getState().width).toBe(560);
+  });
+
+  it("提供可发现的鼠标拖拽热区且不会延伸进标题栏", () => {
+    renderDock();
+
+    const sash = screen.getByRole("separator", { name: "调整右侧面板宽度" });
+    expect(sash).toHaveStyle({
+      width: "14px",
+      left: "-7px",
+      cursor: "col-resize",
+      touchAction: "none",
+    });
+    expect(sash.querySelector("span")).toHaveClass("group-hover:bg-[var(--app-accent)]");
   });
 });

@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::models::TerminalReplaySnapshot;
-use crate::models::{CreateSessionRequest, TerminalSessionProvenance};
+use crate::models::{
+    CreateSessionRequest, StoreCheckpointOutcome, TerminalCheckpoint, TerminalRecoverySnapshot,
+    TerminalSessionProvenance,
+};
 use crate::services::terminal_backend::TerminalAdoptionSnapshot;
 use crate::services::terminal_service::KillReason;
 use crate::services::terminal_service::SessionOutput;
@@ -77,18 +80,42 @@ pub fn app_instance_id() -> &'static str {
     })
 }
 
+#[derive(Debug, Default)]
+enum ResponseField<T> {
+    #[default]
+    Missing,
+    Present(Option<T>),
+}
+
+impl<'de, T> Deserialize<'de> for ResponseField<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Self::Present)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateSessionResponse {
     session_id: String,
     #[serde(default)]
     reused_existing: bool,
+    #[serde(default)]
+    resolved_model_id: ResponseField<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WriteSessionRequest<'a> {
     data: &'a str,
+    /// 缺省 = 用户输入。旧 daemon 不认这个字段，serde 会忽略，降级为原行为。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -190,13 +217,17 @@ impl TerminalDaemonClient {
         )
     }
 
-    /// 客户端存在性控制连接 URL（kind: desktop 计入 desktopClientCount / web 不计入）
+    /// 客户端存在性控制连接 URL（kind: desktop 计入 desktopClientCount / web 不计入）。
+    ///
+    /// instanceId 与 per-session WS 用同一个（批3 闸门接线）：daemon 按它把
+    /// control 连接上报的 hidden 集合关联到该实例的全部会话订阅。
     pub fn websocket_control_url(&self, kind: &str) -> String {
         format!(
-            "ws://{}/ws/control?token={}&kind={}",
+            "ws://{}/ws/control?token={}&kind={}&instanceId={}",
             self.addr,
             urlencoding::encode(&self.token),
-            urlencoding::encode(kind)
+            urlencoding::encode(kind),
+            urlencoding::encode(&self.instance_id)
         )
     }
 
@@ -213,6 +244,17 @@ impl TerminalDaemonClient {
         self.request_empty("POST", "/api/daemon/shutdown", true, None)
     }
 
+    pub fn set_temporary_ssh_password(&self, machine_id: &str, password: &str) -> AppResult<()> {
+        self.post_empty(
+            "/api/ssh-credentials/temporary",
+            true,
+            &serde_json::json!({
+                "machineId": machine_id,
+                "password": password,
+            }),
+        )
+    }
+
     pub fn create_session(&self, request: CreateSessionRequest) -> AppResult<String> {
         self.create_session_with_outcome(request)
             .map(|outcome| outcome.session_id)
@@ -223,6 +265,7 @@ impl TerminalDaemonClient {
         request: CreateSessionRequest,
     ) -> AppResult<crate::services::CreateSessionOutcome> {
         let expected_session_id = request.expected_saved_session_id.clone();
+        let requested_model_id = request.model_id.clone();
         let body =
             serde_json::to_string(&request).map_err(|error| AppError::from(error.to_string()))?;
         let response = self.request_with_timeout(
@@ -237,6 +280,10 @@ impl TerminalDaemonClient {
             reused_existing: parsed.reused_existing
                 || expected_session_id.as_deref() == Some(parsed.session_id.as_str()),
             session_id: parsed.session_id,
+            resolved_model_id: match parsed.resolved_model_id {
+                ResponseField::Missing => requested_model_id,
+                ResponseField::Present(model_id) => model_id,
+            },
         })
     }
 
@@ -419,10 +466,21 @@ impl TerminalDaemonClient {
     }
 
     pub fn write_session(&self, session_id: &str, data: &str) -> AppResult<()> {
+        self.write_session_with_source(session_id, data, None)
+    }
+
+    /// `source = Some("system")` 表示这是前端代答的查询回复：会话活在 daemon 进程，
+    /// ECHO 判定必须由持有 PTY 的那一侧做，所以来源要随请求过去。
+    pub fn write_session_with_source(
+        &self,
+        session_id: &str,
+        data: &str,
+        source: Option<&str>,
+    ) -> AppResult<()> {
         self.post_empty(
             &session_path(session_id, "/write"),
             true,
-            &WriteSessionRequest { data },
+            &WriteSessionRequest { data, source },
         )
     }
 
@@ -539,6 +597,113 @@ impl TerminalDaemonClient {
         let snapshot =
             serde_json::from_str(body).map_err(|error| AppError::from(error.to_string()))?;
         Ok(Some(snapshot))
+    }
+
+    /// 读取 checkpoint+delta 结构化恢复快照（M3b-3）。
+    ///
+    /// 404/405 分级同 upload_checkpoint：结构化 NOT_FOUND = 会话真没了
+    /// （返回 Ok(None)，与旧 get_session_replay_snapshot 口径一致）；
+    /// 无结构化 code = 旧 daemon 缺路由 → CHECKPOINT_UNSUPPORTED
+    /// （调用方回落旧 /snapshot 端点）。
+    pub fn get_session_recovery_snapshot(
+        &self,
+        session_id: &str,
+    ) -> AppResult<Option<TerminalRecoverySnapshot>> {
+        let response = self.request(
+            "GET",
+            &session_path(session_id, "/recovery-snapshot"),
+            true,
+            None,
+        )?;
+        let (status, body) = split_http_response(&response)?;
+        let structured_code = |body: &str| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value.get("code")?.as_str().map(str::to_string))
+        };
+        match status {
+            code if (200..300).contains(&code) => {
+                let snapshot = serde_json::from_str(body)
+                    .map_err(|error| AppError::from(error.to_string()))?;
+                Ok(Some(snapshot))
+            }
+            404 | 405 => {
+                if structured_code(body).as_deref() == Some("NOT_FOUND") {
+                    Ok(None)
+                } else {
+                    Err(AppError::coded(
+                        "CHECKPOINT_UNSUPPORTED",
+                        format!("daemon has no recovery-snapshot endpoint (HTTP {status})"),
+                    ))
+                }
+            }
+            code => Err(daemon_http_error(code, body)),
+        }
+    }
+
+    /// 上传前端拍摄的终端画面照片（M3b-2）。
+    ///
+    /// - 200 → `Accepted { anchor_seq }`；
+    /// - 409 + 结构化拒收 code → 对应 `Rejected*` 变体（拒收是**结果**不是错误，
+    ///   幂等重试会拿到 STALE_ANCHOR）；409 的其他 code（如 SESSION_CLAIMED）仍是错误；
+    /// - 404/405 无结构化 NOT_FOUND → 旧 daemon 无此路由，返回
+    ///   `CHECKPOINT_UNSUPPORTED` 结构化错误（app 侧 capability 探测点，
+    ///   首个命中后应关断防探测风暴）。
+    pub fn upload_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint: &TerminalCheckpoint,
+    ) -> AppResult<StoreCheckpointOutcome> {
+        let body =
+            serde_json::to_string(checkpoint).map_err(|error| AppError::from(error.to_string()))?;
+        let response = self.request(
+            "POST",
+            &session_path(session_id, "/checkpoint"),
+            true,
+            Some(&body),
+        )?;
+        let (status, body) = split_http_response(&response)?;
+        let structured_code = |body: &str| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value.get("code")?.as_str().map(str::to_string))
+        };
+        match status {
+            code if (200..300).contains(&code) => {
+                let value: serde_json::Value = serde_json::from_str(body)
+                    .map_err(|error| AppError::from(error.to_string()))?;
+                let anchor_seq = value
+                    .get("anchorSeq")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        AppError::from("checkpoint upload response missing anchorSeq")
+                    })?;
+                Ok(StoreCheckpointOutcome::Accepted { anchor_seq })
+            }
+            409 => match structured_code(body).as_deref() {
+                Some("STALE_ANCHOR") => Ok(StoreCheckpointOutcome::RejectedStaleAnchor),
+                Some("ANCHOR_GAP") => Ok(StoreCheckpointOutcome::RejectedAnchorGap),
+                Some("FUTURE_ANCHOR") => Ok(StoreCheckpointOutcome::RejectedFutureAnchor),
+                Some("EPOCH_MISMATCH") => Ok(StoreCheckpointOutcome::RejectedEpochMismatch),
+                Some("TOO_LARGE") => Ok(StoreCheckpointOutcome::RejectedTooLarge),
+                // SESSION_CLAIMED 等其他 409：不是拒收裁决，按错误上抛。
+                _ => Err(daemon_http_error(status, body)),
+            },
+            404 | 405 => {
+                if structured_code(body).as_deref() == Some("NOT_FOUND") {
+                    // 新 daemon 的会话不存在（与旧 daemon 的未知路由区分开）。
+                    Err(AppError::NotFound(format!(
+                        "session not found for checkpoint upload: {session_id}"
+                    )))
+                } else {
+                    Err(AppError::coded(
+                        "CHECKPOINT_UNSUPPORTED",
+                        format!("daemon has no checkpoint endpoint (HTTP {status})"),
+                    ))
+                }
+            }
+            code => Err(daemon_http_error(code, body)),
+        }
     }
 
     fn get_json<T>(&self, path: &str, authorize: bool) -> AppResult<T>
@@ -670,7 +835,41 @@ where
     serde_json::from_str(body).map_err(|error| AppError::from(error.to_string()))
 }
 
+/// daemon 因反序列化失败拒收请求（枚举新增变体但 daemon 二进制没重建）。
+///
+/// axum 对 body 反序列化失败返回 422，serde 的错误文本里带 `unknown variant`。
+/// 这条在 CLI 工具（`CliTool`）新增变体时必踩：`tauri dev` **不重建** daemon，
+/// `binaries/` 里躺着的是历史构建，新变体在 daemon 侧是未知枚举值。
+/// 原始报错只有一句 `HTTP 422: ...unknown variant`，看不出该去重建什么。
+///
+/// **有意不收窄到 `cliTool`**：本函数服务所有 daemon 请求，评审曾建议加上
+/// "错误文本必须同时提到 cliTool" 以免误报。但 unknown variant 型 422 的成因
+/// 只有一个——app 发出了 daemon 的 serde 枚举不认识的值，即 daemon 比 app 旧。
+/// 这对 `LaunchRuntime`、`TerminalBufferMode` 等任何枚举都成立，给出的修复动作
+/// 也完全相同。收窄到 cliTool 反而会让这个守卫在下一个新增枚举上失效，
+/// 而那正是它存在的意义。故提示语只说"枚举值"，不指名 CLI。
+fn stale_daemon_hint(status: u16, body: &str) -> Option<String> {
+    if status != 422 || !body.contains("unknown variant") {
+        return None;
+    }
+    // 修复指引按构建环境区分：dev 下 daemon 是手工拷进 binaries/ 的，重建即可；
+    // 安装版的 daemon 随安装包分发，用户侧的正解是升级应用而不是自己编译。
+    let remedy = if cfg!(debug_assertions) {
+        "需 `cargo build -p cc-panes-daemon` 并把新 exe 拷到 <target-dir>/debug/binaries/，\
+         再杀掉旧 daemon 重启。注意 `tauri dev` 不会重建 external binaries。"
+    } else {
+        "请退出应用（含托盘）让 daemon 一并退出后重新启动；若仍复现，说明安装包内的 \
+         daemon 与主程序版本不一致，需要重新安装/升级。"
+    };
+    Some(format!(
+        "daemon 二进制过旧，无法识别本次请求中的枚举值（{body}）。{remedy}"
+    ))
+}
+
 fn daemon_http_error(status: u16, body: &str) -> AppError {
+    if let Some(hint) = stale_daemon_hint(status, body) {
+        return AppError::coded("DAEMON_BINARY_STALE", hint);
+    }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         let code = value.get("code").and_then(serde_json::Value::as_str);
         let message = value.get("message").and_then(serde_json::Value::as_str);
@@ -855,6 +1054,213 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sends_temporary_ssh_password_to_daemon() {
+        let response = http_json_response("204 No Content", "");
+        let (addr, rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        client
+            .set_temporary_ssh_password("machine-1", "temporary-secret")
+            .expect("temporary password accepted");
+
+        let request = rx.recv().expect("captured request");
+        assert!(request.starts_with("POST /api/ssh-credentials/temporary "));
+        assert!(request.contains("Authorization: Bearer secret"));
+        assert!(request.contains("\"machineId\":\"machine-1\""));
+        assert!(request.contains("\"password\":\"temporary-secret\""));
+    }
+
+    // ===== checkpoint 上传（M3b-2）=====
+
+    fn test_checkpoint_payload() -> TerminalCheckpoint {
+        TerminalCheckpoint {
+            checkpoint_epoch: 7,
+            anchor_seq: 5,
+            snapshot_ansi: "PHOTO".to_string(),
+            buffer_mode: TerminalBufferMode::Normal,
+            cols: 80,
+            rows: 24,
+            checkpointed_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn upload_checkpoint_maps_accepted_response() {
+        let response = http_json_response("200 OK", r#"{"accepted":true,"anchorSeq":5}"#);
+        let (addr, rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let outcome = client
+            .upload_checkpoint("s1", &test_checkpoint_payload())
+            .expect("upload outcome");
+        assert_eq!(outcome, StoreCheckpointOutcome::Accepted { anchor_seq: 5 });
+
+        let request = rx.recv().expect("captured request");
+        assert!(request.starts_with("POST /api/sessions/s1/checkpoint "));
+        assert!(request.contains("\"anchorSeq\":5"));
+    }
+
+    #[test]
+    fn upload_checkpoint_maps_structured_409_to_rejection_not_error() {
+        let response = http_json_response("409 Conflict", r#"{"code":"STALE_ANCHOR"}"#);
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let outcome = client
+            .upload_checkpoint("s1", &test_checkpoint_payload())
+            .expect("rejection is an outcome, not an error");
+        assert_eq!(outcome, StoreCheckpointOutcome::RejectedStaleAnchor);
+    }
+
+    /// SESSION_CLAIMED 等其他 409 不是拒收裁决：必须按错误上抛，不能被
+    /// 误映射成 stale（只读镜像会以为「照片只是旧了」而继续重拍）。
+    #[test]
+    fn upload_checkpoint_keeps_claim_conflict_as_error() {
+        let response = http_json_response(
+            "409 Conflict",
+            r#"{"code":"SESSION_CLAIMED","message":"held","owner":"inst-b"}"#,
+        );
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let error = client
+            .upload_checkpoint("s1", &test_checkpoint_payload())
+            .expect_err("claim conflict must stay an error");
+        assert_eq!(error.code(), Some("SESSION_CLAIMED"));
+    }
+
+    /// 旧 daemon 无此路由：错误必须可区分（capability 探测点，前端首个命中后关断）。
+    #[test]
+    fn upload_checkpoint_flags_missing_route_as_unsupported() {
+        let response = http_json_response("404 Not Found", r#"{"message":"no route"}"#);
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let error = client
+            .upload_checkpoint("s1", &test_checkpoint_payload())
+            .expect_err("missing route must error");
+        assert_eq!(error.code(), Some("CHECKPOINT_UNSUPPORTED"));
+    }
+
+    /// 新 daemon 的结构化 NOT_FOUND = 会话真不存在，与旧 daemon 缺路由区分开。
+    #[test]
+    fn upload_checkpoint_distinguishes_session_not_found_from_missing_route() {
+        let response = http_json_response(
+            "404 Not Found",
+            r#"{"code":"NOT_FOUND","message":"Session not found"}"#,
+        );
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let error = client
+            .upload_checkpoint("s1", &test_checkpoint_payload())
+            .expect_err("missing session must error");
+        assert!(matches!(error, AppError::NotFound(_)));
+    }
+
+    // ===== recovery-snapshot 读链（M3b-3）=====
+    //
+    // 分级与 upload 侧同款：结构化 NOT_FOUND = 会话真没了（Ok(None)，正常事件）；
+    // 无 code 的 404/405 = 旧 daemon 缺路由（CHECKPOINT_UNSUPPORTED，能力关断）。
+    // 两者搞混的后果不对称——把「会话没了」错判成「能力不支持」会让 app 对
+    // **所有**会话永久关掉 checkpoint 恢复，退回全量重放。
+
+    #[test]
+    fn recovery_snapshot_parses_checkpoint_and_delta() {
+        let response = http_json_response(
+            "200 OK",
+            r#"{"checkpoint":{"checkpointEpoch":7,"anchorSeq":5,"snapshotAnsi":"PHOTO","bufferMode":"normal","cols":80,"rows":24,"checkpointedAtMs":1},"delta":"TAIL","bufferMode":"normal","endSeq":9,"checkpointEpoch":7}"#,
+        );
+        let (addr, rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let snapshot = client
+            .get_session_recovery_snapshot("s1")
+            .expect("recovery snapshot")
+            .expect("present snapshot");
+
+        let checkpoint = snapshot.checkpoint.expect("checkpoint present");
+        assert_eq!(checkpoint.snapshot_ansi, "PHOTO");
+        assert_eq!(checkpoint.anchor_seq, 5);
+        assert_eq!(snapshot.delta, "TAIL");
+        assert_eq!(snapshot.end_seq, 9);
+        assert_eq!(snapshot.checkpoint_epoch, 7);
+
+        let request = rx.recv().expect("captured request");
+        assert!(request.starts_with("GET /api/sessions/s1/recovery-snapshot "));
+    }
+
+    /// 无照片的会话：checkpoint 缺省为 null，delta 是全窗口——消费方只有一个形状。
+    #[test]
+    fn recovery_snapshot_tolerates_absent_checkpoint() {
+        let response = http_json_response(
+            "200 OK",
+            r#"{"delta":"FULL","bufferMode":"normal","endSeq":3,"checkpointEpoch":0}"#,
+        );
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let snapshot = client
+            .get_session_recovery_snapshot("s1")
+            .expect("recovery snapshot")
+            .expect("present snapshot");
+
+        assert!(snapshot.checkpoint.is_none());
+        assert_eq!(snapshot.delta, "FULL");
+    }
+
+    #[test]
+    fn recovery_snapshot_structured_not_found_is_ok_none() {
+        let response = http_json_response(
+            "404 Not Found",
+            r#"{"code":"NOT_FOUND","message":"Session not found"}"#,
+        );
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        assert!(client
+            .get_session_recovery_snapshot("gone")
+            .expect("missing session is not an error")
+            .is_none());
+    }
+
+    #[test]
+    fn recovery_snapshot_bare_404_flags_missing_route_as_unsupported() {
+        let response = http_json_response("404 Not Found", r#"{"message":"no route"}"#);
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let error = client
+            .get_session_recovery_snapshot("s1")
+            .expect_err("missing route must error");
+        assert_eq!(error.code(), Some("CHECKPOINT_UNSUPPORTED"));
+    }
+
+    /// 旧 daemon 也可能把未知路由回成 405（路由表里有路径、没这个方法）。
+    #[test]
+    fn recovery_snapshot_405_flags_missing_route_as_unsupported() {
+        let response = http_json_response("405 Method Not Allowed", r#"{"message":"nope"}"#);
+        let (addr, _rx) = spawn_response_server(response);
+        let client = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1));
+
+        let error = client
+            .get_session_recovery_snapshot("s1")
+            .expect_err("missing route must error");
+        assert_eq!(error.code(), Some("CHECKPOINT_UNSUPPORTED"));
+    }
+
     // ===== 写权限租约（docs/61 阶段 2）=====
 
     #[test]
@@ -978,6 +1384,38 @@ mod tests {
     }
 
     #[test]
+    fn stale_daemon_hint_only_fires_on_unknown_variant_422() {
+        let body = r#"{"error":"Failed to deserialize the JSON body into the target type: cliTool: unknown variant `deepseek`"}"#;
+        let hint = stale_daemon_hint(422, body).expect("422 + unknown variant should hint");
+        assert!(hint.contains("daemon 二进制过旧"));
+        // 修复指引按构建环境分叉；测试跑在 debug 下走重建分支
+        #[cfg(debug_assertions)]
+        assert!(hint.contains("cargo build -p cc-panes-daemon"));
+        #[cfg(not(debug_assertions))]
+        assert!(hint.contains("重新安装"));
+
+        // 非 CLI 的枚举同样命中——这是有意的，成因与修复动作完全一致
+        assert!(
+            stale_daemon_hint(422, r#"{"error":"runtimeKind: unknown variant `podman`"}"#)
+                .is_some()
+        );
+
+        // 其它 422（字段缺失等）不该被误报成二进制过旧
+        assert!(stale_daemon_hint(422, r#"{"error":"missing field `cols`"}"#).is_none());
+        // 其它状态码即使含同样文本也不命中
+        assert!(stale_daemon_hint(400, body).is_none());
+    }
+
+    #[test]
+    fn daemon_http_error_surfaces_stale_binary_code() {
+        let error = daemon_http_error(
+            422,
+            r#"{"error":"cliTool: unknown variant `deepseek`, expected one of ..."#,
+        );
+        assert!(error.to_string().contains("daemon 二进制过旧"));
+    }
+
+    #[test]
     fn create_session_posts_json_body_and_parses_session_id() {
         let response = http_json_response("201 Created", r#"{"sessionId":"session-1"}"#);
         let (addr, rx) = spawn_response_server(response);
@@ -1015,6 +1453,30 @@ mod tests {
 
         assert_eq!(outcome.session_id, "replacement-1");
         assert!(outcome.reused_existing);
+    }
+
+    #[test]
+    fn create_session_distinguishes_missing_and_explicit_null_resolved_model() {
+        let mut request = test_create_request();
+        request.model_id = Some("requested-model".to_string());
+        let response = http_json_response("201 Created", r#"{"sessionId":"legacy"}"#);
+        let (addr, _) = spawn_response_server(response);
+        let legacy = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1))
+            .create_session_with_outcome(request.clone())
+            .expect("legacy response");
+        assert_eq!(legacy.resolved_model_id.as_deref(), Some("requested-model"));
+
+        let response = http_json_response(
+            "201 Created",
+            r#"{"sessionId":"native","resolvedModelId":null}"#,
+        );
+        let (addr, _) = spawn_response_server(response);
+        let native = TerminalDaemonClient::new(addr.to_string(), "secret")
+            .with_timeout(Duration::from_secs(1))
+            .create_session_with_outcome(request)
+            .expect("explicit null response");
+        assert_eq!(native.resolved_model_id, None);
     }
 
     #[test]
@@ -1060,11 +1522,12 @@ mod tests {
 
     #[test]
     fn write_submit_resize_and_kill_use_rest_paths() {
-        let cases: Vec<(
+        type RestCase = (
             Box<dyn FnOnce(TerminalDaemonClient) -> AppResult<()>>,
-            &str,
-            &str,
-        )> = vec![
+            &'static str,
+            &'static str,
+        );
+        let cases: Vec<RestCase> = vec![
             (
                 Box::new(|client| client.write_session("session A", "abc")),
                 "POST /api/sessions/session%20A/write HTTP/1.1",

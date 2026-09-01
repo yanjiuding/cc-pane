@@ -26,34 +26,65 @@ export interface TerminalHiddenWriteBuffer {
    */
   didOverflow(): boolean;
   pendingLength(): number;
+  /** 诊断当前常驻字符串槽数量，防止微小 chunk 退化为无界对象数组。 */
+  pendingChunkCount(): number;
 }
 
 /** 隐藏输出保留上限（字符数）。 */
 const DEFAULT_MAX_PENDING_CHARS = 512 * 1024;
 const HIDDEN_OUTPUT_TRUNCATED_NOTICE =
   "\x18\r\n\x1b[33m[CC-Panes] Hidden terminal output was truncated to protect memory.\x1b[0m\r\n";
+const MAX_OPEN_CHUNKS = 128;
+const TARGET_BLOCK_CHARS = 8 * 1024;
+const MAX_SEALED_BLOCKS = 64;
 
 interface CreateTerminalHiddenWriteBufferOptions {
   /** 当前终端是否可见。可见时数据直通，不进积压。 */
   isVisible: () => boolean;
-  maxPendingChars?: number;
+  /**
+   * 保留上限（字符数）。传函数则每次 push 时求值——全局共享预算会随后台终端
+   * 数量增减而变化（terminalHiddenBudget.ts），固定值取不到这种动态性。
+   */
+  maxPendingChars?: number | (() => number);
   /** 首次超过上限时调用；参数是触发截断的 chunk 长度。 */
   onOverflowDrop?: (droppedChunkLength: number) => void;
+  /** reset（换绑/解绑）时调用，用于退出全局预算分母。 */
+  onReset?: () => void;
 }
 
 export function createTerminalHiddenWriteBuffer({
   isVisible,
   maxPendingChars = DEFAULT_MAX_PENDING_CHARS,
   onOverflowDrop,
+  onReset,
 }: CreateTerminalHiddenWriteBufferOptions): TerminalHiddenWriteBuffer {
-  let pending: string[] = [];
+  const currentMaxPendingChars = (): number =>
+    typeof maxPendingChars === "function" ? maxPendingChars() : maxPendingChars;
+  let sealedBlocks: string[] = [];
+  let openChunks: string[] = [];
+  let openLength = 0;
   let pendingLength = 0;
   let overflowed = false;
 
+  const sealOpenChunks = (): void => {
+    if (openChunks.length === 0) return;
+    sealedBlocks.push(openChunks.join(""));
+    openChunks = [];
+    openLength = 0;
+
+    if (sealedBlocks.length >= MAX_SEALED_BLOCKS) {
+      sealedBlocks = [sealedBlocks.join("")];
+    }
+  };
+
   const takeAll = (): string | null => {
     if (pendingLength === 0 && !overflowed) return null;
-    const merged = pending.join("") + (overflowed ? HIDDEN_OUTPUT_TRUNCATED_NOTICE : "");
-    pending = [];
+    const merged = sealedBlocks.join("")
+      + openChunks.join("")
+      + (overflowed ? HIDDEN_OUTPUT_TRUNCATED_NOTICE : "");
+    sealedBlocks = [];
+    openChunks = [];
+    openLength = 0;
     pendingLength = 0;
     overflowed = false;
     return merged;
@@ -71,27 +102,39 @@ export function createTerminalHiddenWriteBuffer({
       }
 
       if (overflowed) return null;
-      if (pendingLength + data.length > maxPendingChars) {
+      if (pendingLength + data.length > currentMaxPendingChars()) {
         overflowed = true;
         onOverflowDrop?.(data.length);
         return null;
       }
 
-      pending.push(data);
+      openChunks.push(data);
+      openLength += data.length;
       pendingLength += data.length;
+      if (openChunks.length >= MAX_OPEN_CHUNKS || openLength >= TARGET_BLOCK_CHARS) {
+        sealOpenChunks();
+      }
       return null;
     },
 
     drain: takeAll,
 
     reset(): void {
-      pending = [];
+      sealedBlocks = [];
+      openChunks = [];
+      openLength = 0;
       pendingLength = 0;
       overflowed = false;
+      // 退出全局预算分母：reset 发生在换绑/解绑，此后本缓冲不再积压。分母只增
+      // 不减的话，解绑过的缓冲会永久占着一份配额，把其余后台终端的额度压小。
+      // 下一次 push 若仍处于隐藏态会重新登记（幂等）。
+      onReset?.();
     },
 
     didOverflow: () => overflowed,
 
     pendingLength: () => pendingLength,
+
+    pendingChunkCount: () => sealedBlocks.length + openChunks.length,
   };
 }

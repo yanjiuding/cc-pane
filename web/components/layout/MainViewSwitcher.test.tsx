@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import MainViewSwitcher from "./MainViewSwitcher";
 import type { AppViewMode, ActivityView } from "@/stores/useActivityBarStore";
@@ -19,7 +19,17 @@ vi.mock("@/components/editor", () => ({
   FileEditorPanel: () => <div data-testid="file-editor" />,
 }));
 vi.mock("@/components/todo/TodoManager", () => ({
-  default: () => <div data-testid="todo-manager" />,
+  default: ({
+    children,
+  }: {
+    children?: (parts: { sidebar: React.ReactNode; content: React.ReactNode }) => React.ReactNode;
+  }) => {
+    if (!children) return <div data-testid="todo-manager" />;
+    return children({
+      sidebar: <div data-testid="todo-sidebar" />,
+      content: <div data-testid="todo-manager" />,
+    });
+  },
 }));
 vi.mock("@/components/selfchat", () => ({
   SelfChatManager: () => <div data-testid="selfchat-manager" />,
@@ -30,17 +40,32 @@ vi.mock("@/components/home", () => ({
 vi.mock("@/components/providers", () => ({
   ProvidersPanel: () => <div data-testid="providers-panel" />,
 }));
-vi.mock("@/components/resources/ResourceHub", () => ({
-  default: () => <div data-testid="resource-hub" />,
-}));
 vi.mock("@/components/orchestration/OrchestrationOverlay", () => ({
   default: () => <div data-testid="orchestration-overlay" />,
+}));
+vi.mock("@/components/canvas/PaneFlowOverlay", () => ({
+  default: () => <div data-testid="pane-flow-overlay" />,
 }));
 vi.mock("@/components/layoutbar/LayoutTopBar", () => ({
   default: () => <div data-testid="layout-top-bar" />,
 }));
 vi.mock("@/components/layout/MainWallpaperLayer", () => ({
   default: () => <div data-testid="main-wallpaper-layer" />,
+}));
+vi.mock("@/components/media/MediaStudio", () => ({
+  default: ({
+    kind,
+    onKindChange,
+  }: {
+    kind: "image" | "video";
+    onKindChange?: (kind: "image" | "video") => void;
+  }) => (
+    <div data-testid="media-studio-mock" data-media-kind={kind}>
+      <button type="button" onClick={() => onKindChange?.(kind === "image" ? "video" : "image")}>
+        Switch media kind
+      </button>
+    </div>
+  ),
 }));
 
 const activityState = vi.hoisted(() => ({
@@ -49,6 +74,9 @@ const activityState = vi.hoisted(() => ({
   appViewMode: "panes" as AppViewMode,
   orchestrationOverlayOpen: false,
   closeOrchestrationOverlay: () => {},
+  setAppViewMode: (mode: AppViewMode) => {
+    activityState.appViewMode = mode;
+  },
 }));
 
 const layoutUiState = vi.hoisted(() => ({
@@ -69,11 +97,16 @@ const wallpaperState = vi.hoisted(() => ({
   assetUrl: null as string | null,
 }));
 
+const canvasDisplayState = vi.hoisted(() => ({
+  mode: "panel" as "panel" | "canvas",
+}));
+
 vi.mock("@/stores", () => ({
   usePanesStore: (selector: (s: typeof panesState) => unknown) => selector(panesState),
   useActivityBarStore: (selector: (s: typeof activityState) => unknown) => selector(activityState),
   useLayoutUiStore: (selector: (s: typeof layoutUiState) => unknown) => selector(layoutUiState),
   useWallpaperStore: (selector: (s: typeof wallpaperState) => unknown) => selector(wallpaperState),
+  useCanvasDisplayStore: (selector: (s: typeof canvasDisplayState) => unknown) => selector(canvasDisplayState),
 }));
 
 function setMode(mode: AppViewMode, overrides: Partial<typeof activityState> = {}) {
@@ -82,6 +115,7 @@ function setMode(mode: AppViewMode, overrides: Partial<typeof activityState> = {
   activityState.activeView = "explorer";
   activityState.orchestrationOverlayOpen = false;
   Object.assign(activityState, overrides);
+  canvasDisplayState.mode = "panel";
 }
 
 describe("MainViewSwitcher 覆盖全部 appViewMode", () => {
@@ -117,10 +151,26 @@ describe("MainViewSwitcher 覆盖全部 appViewMode", () => {
     expect(screen.getAllByTestId("home-dashboard")).toHaveLength(1);
   });
 
-  it("todo → TodoManager 全屏", () => {
+  it("todo → 共享侧栏中的任务列表 + Todo 主内容", () => {
     setMode("todo");
     render(<MainViewSwitcher onOpenTerminal={() => {}} />);
+    expect(screen.getByTestId("todo-sidebar")).toBeVisible();
     expect(screen.getByTestId("todo-manager")).toBeVisible();
+    expect(screen.queryByTestId("sidebar")).toBeNull();
+  });
+
+  it("panes 与 todo 切换时复用同一个展开状态的侧栏过渡容器", () => {
+    setMode("panes");
+    const { rerender } = render(<MainViewSwitcher onOpenTerminal={() => {}} />);
+    const regularSidebar = screen.getByTestId("sidebar");
+    const transition = regularSidebar.parentElement?.parentElement;
+
+    setMode("todo");
+    rerender(<MainViewSwitcher onOpenTerminal={() => {}} />);
+
+    const todoSidebar = screen.getByTestId("todo-sidebar");
+    expect(todoSidebar.parentElement?.parentElement).toBe(transition);
+    expect(transition).toHaveStyle({ gridTemplateColumns: "1fr" });
   });
 
   it("selfchat → SelfChatManager 全屏", () => {
@@ -135,10 +185,20 @@ describe("MainViewSwitcher 覆盖全部 appViewMode", () => {
     expect(screen.getByTestId("providers-panel")).toBeVisible();
   });
 
-  it("resources → ResourceHub 全屏", () => {
-    setMode("resources");
-    render(<MainViewSwitcher onOpenTerminal={() => {}} />);
-    expect(screen.getByTestId("resource-hub")).toBeVisible();
+  it("imageGen 与 videoGen 共用一个媒体工作区并可在其中切换类型", async () => {
+    setMode("imageGen");
+    const { rerender } = render(<MainViewSwitcher onOpenTerminal={() => {}} />);
+
+    expect(screen.getByTestId("media-workspace-shell")).toBeVisible();
+    await waitFor(() => expect(screen.getAllByTestId("media-studio-mock")).toHaveLength(1));
+    expect(screen.getByTestId("media-studio-mock")).toHaveAttribute("data-media-kind", "image");
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch media kind" }));
+    expect(activityState.appViewMode).toBe("videoGen");
+
+    rerender(<MainViewSwitcher onOpenTerminal={() => {}} />);
+    expect(screen.getAllByTestId("media-studio-mock")).toHaveLength(1);
+    expect(screen.getByTestId("media-studio-mock")).toHaveAttribute("data-media-kind", "video");
   });
 
   it("files → Sidebar + FileEditorPanel 组合", () => {
@@ -153,6 +213,7 @@ describe("MainViewSwitcher 覆盖全部 appViewMode", () => {
     const { unmount } = render(<MainViewSwitcher onOpenTerminal={() => {}} />);
     expect(screen.getByTestId("sidebar")).toBeInTheDocument();
     expect(screen.getByTestId("pane-container")).toBeInTheDocument();
+    expect(screen.getByTestId("pane-flow-overlay")).toBeInTheDocument();
     expect(screen.queryByTestId("orchestration-overlay")).toBeNull();
     unmount();
 
@@ -162,10 +223,21 @@ describe("MainViewSwitcher 覆盖全部 appViewMode", () => {
     expect(screen.getByTestId("pane-container")).toBeInTheDocument();
   });
 
+  it("Canvas 模式隐藏默认 pane 布局并让独立 Canvas 占满主内容区", () => {
+    setMode("panes");
+    canvasDisplayState.mode = "canvas";
+    render(<MainViewSwitcher onOpenTerminal={() => {}} />);
+
+    expect(screen.getByTestId("pane-flow-overlay")).toBeVisible();
+    expect(screen.getByTestId("pane-flow-overlay").closest("[data-terminal-canvas-view]")).toHaveStyle({ display: "block" });
+    expect(screen.getByTestId("pane-container").closest("[data-terminal-layout-view]")).toHaveStyle({ display: "none" });
+  });
+
   it("orchestration → panes 兼容态 + overlay，且不渲染 Sidebar", () => {
     setMode("orchestration", { activeView: "orchestration", sidebarVisible: false });
     render(<MainViewSwitcher onOpenTerminal={() => {}} />);
     expect(screen.getByTestId("pane-container")).toBeInTheDocument();
+    expect(screen.getByTestId("pane-flow-overlay")).toBeInTheDocument();
     expect(screen.getByTestId("orchestration-overlay")).toBeInTheDocument();
     expect(screen.queryByTestId("sidebar")).toBeNull();
   });

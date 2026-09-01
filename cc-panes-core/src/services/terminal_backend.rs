@@ -1,14 +1,18 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{CreateSessionRequest, TerminalReplaySnapshot, TerminalSessionProvenance};
+use crate::models::{
+    CreateSessionRequest, StoreCheckpointOutcome, TerminalCheckpoint, TerminalRecoverySnapshot,
+    TerminalReplaySnapshot, TerminalSessionProvenance,
+};
 use crate::services::daemon_client::TerminalDaemonClient;
 use crate::services::terminal_service::KillReason;
 use crate::services::terminal_service::SessionOutput;
 use crate::services::terminal_service::SessionStatus;
 use crate::services::terminal_service::TerminalService;
-use crate::services::SessionStatusInfo;
+use crate::services::{SessionStatusInfo, TerminalLinkContext};
 use crate::utils::error::AppError;
 use crate::utils::AppResult;
 
@@ -29,9 +33,17 @@ pub struct TerminalAdoptionSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutomaticWriteAuthority {
+    ExclusiveInProcess,
+    EnforcedLease { owner_instance_id: String },
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSessionOutcome {
     pub session_id: String,
     pub reused_existing: bool,
+    pub resolved_model_id: Option<String>,
 }
 
 fn current_epoch_millis() -> u64 {
@@ -53,13 +65,21 @@ pub trait TerminalBackend: Send + Sync {
         request: CreateSessionRequest,
     ) -> AppResult<CreateSessionOutcome> {
         let expected_session_id = request.expected_saved_session_id.clone();
+        let resolved_model_id = request.model_id.clone();
         let session_id = self.create_session(request)?;
         Ok(CreateSessionOutcome {
             reused_existing: expected_session_id.as_deref() == Some(session_id.as_str()),
             session_id,
+            resolved_model_id,
         })
     }
     fn write(&self, session_id: &str, data: &str) -> AppResult<()>;
+
+    /// 写入前端代答的终端查询回复。默认等同 `write`；持有 PTY 的实现覆盖它，
+    /// 以便在 tty 回显开着时抑制——那种情况下回复会变成可见垃圾并污染输入队列。
+    fn write_reply(&self, session_id: &str, data: &str) -> AppResult<()> {
+        self.write(session_id, data)
+    }
     fn submit_text_to_session(&self, session_id: &str, text: &str) -> AppResult<()>;
     /// Returns whether the terminal has enabled DEC private mode 2004.
     /// Backends without a readiness bridge return false.
@@ -92,6 +112,42 @@ pub trait TerminalBackend: Send + Sync {
         &self,
         session_id: &str,
     ) -> AppResult<Option<TerminalReplaySnapshot>>;
+    /// 存储前端上传的画面照片（M3b-1）。默认不支持：daemon 客户端等远端后端
+    /// 在 M3b-2/3 才接线，mock 后端不受影响。
+    fn store_session_checkpoint(
+        &self,
+        _session_id: &str,
+        _checkpoint: TerminalCheckpoint,
+    ) -> AppResult<StoreCheckpointOutcome> {
+        Err(AppError::from("checkpoint not supported by this backend"))
+    }
+    /// 读取 checkpoint+delta 结构化恢复快照（M3b-1）。默认不支持，同上。
+    fn get_session_recovery_snapshot(
+        &self,
+        _session_id: &str,
+    ) -> AppResult<Option<TerminalRecoverySnapshot>> {
+        Err(AppError::from("checkpoint not supported by this backend"))
+    }
+    /// 记录前端的输出投递回执（B-5）。
+    ///
+    /// 默认 no-op：daemon 客户端后端的会话活在 daemon 进程，回执经 control WS
+    /// 直达那边，本地这层没有账可记；mock 后端同理。in-process 后端覆盖之。
+    ///
+    /// 不返回 Result——回执是骑在数据路径上的优化，会话销毁与在途回执天生会赛跑，
+    /// 为此报错只会在日志里刷噪音。
+    fn ack_terminal_output(&self, _session_id: &str, _processed_end_seq: u64) {}
+    /// 设置共享 MCP running URL 覆盖表（control 通道推送而来）。
+    ///
+    /// 默认 no-op：daemon 客户端后端的会话活在 daemon 进程，推送经 control WS 直达
+    /// 那边，本地这层没有表可存；mock 后端同理。in-process 后端覆盖之。
+    ///
+    /// 不返回 Result——推送是 best-effort，为此报错只会刷噪音。
+    fn set_shared_mcp_url_override(&self, _urls: Option<HashMap<String, String>>) {}
+    /// scrollback 设置变更后重算活跃会话的 replay 上限。
+    ///
+    /// 默认 no-op：daemon 客户端后端的会话在 daemon 进程，那边有自己的
+    /// SettingsService 与会话表；mock 后端同理。in-process 后端覆盖之。
+    fn apply_scrollback_setting(&self, _scrollback_rows: u32) {}
     /// 按 launch_id 反查会话 id（launch_task 推导 parent_session_id 用）。
     /// daemon 模式下会话建在 daemon 进程，必须走 backend 而非 app 本地 service。
     /// 默认返回 `None`（不支持反查的后端，如测试 mock）；真实后端覆盖之。
@@ -132,6 +188,12 @@ pub trait TerminalBackend: Send + Sync {
         false
     }
 
+    /// Proves whether this backend may perform unattended terminal writes.
+    /// Unknown implementations fail closed by default.
+    fn automatic_write_authority(&self, _session_id: &str) -> AppResult<AutomaticWriteAuthority> {
+        Ok(AutomaticWriteAuthority::Unavailable)
+    }
+
     /// Complete adoption snapshot. Non-daemon backends expose statuses but no ownership facts.
     fn adoption_snapshot(&self) -> AppResult<TerminalAdoptionSnapshot> {
         Ok(TerminalAdoptionSnapshot {
@@ -150,6 +212,10 @@ pub trait TerminalBackend: Send + Sync {
         &self,
         _session_id: &str,
     ) -> AppResult<Option<TerminalSessionProvenance>> {
+        Ok(None)
+    }
+
+    fn terminal_link_context(&self, _session_id: &str) -> AppResult<Option<TerminalLinkContext>> {
         Ok(None)
     }
 }
@@ -380,8 +446,48 @@ impl TerminalBackend for TerminalService {
         })
     }
 
+    fn create_session_with_outcome(
+        &self,
+        request: CreateSessionRequest,
+    ) -> AppResult<CreateSessionOutcome> {
+        TerminalService::create_session_with_outcome(
+            self,
+            request.launch_id.as_deref(),
+            &request.project_path,
+            request.cols,
+            request.rows,
+            request.workspace_name.as_deref(),
+            request.provider_id.as_deref(),
+            request.model_id.as_deref(),
+            request.provider_selection,
+            request.launch_profile_id.as_deref(),
+            request.workspace_path.as_deref(),
+            request.workspace_snapshot_id.as_deref(),
+            request.effective_cli_tool(),
+            request.resume_id.as_deref(),
+            request.skip_mcp,
+            request.append_system_prompt.as_deref(),
+            request.initial_prompt.as_deref(),
+            request.yolo_mode,
+            request.adapter_options.as_ref(),
+            request.extra_env.as_ref(),
+            request.ssh.as_ref(),
+            request.wsl.as_ref(),
+        )
+        .map_err(|error| {
+            error
+                .downcast_ref::<AppError>()
+                .cloned()
+                .unwrap_or_else(|| AppError::from(error))
+        })
+    }
+
     fn write(&self, session_id: &str, data: &str) -> AppResult<()> {
         TerminalService::write(self, session_id, data).map_err(AppError::from)
+    }
+
+    fn write_reply(&self, session_id: &str, data: &str) -> AppResult<()> {
+        TerminalService::write_reply(self, session_id, data).map_err(AppError::from)
     }
 
     fn submit_text_to_session(&self, session_id: &str, text: &str) -> AppResult<()> {
@@ -427,6 +533,29 @@ impl TerminalBackend for TerminalService {
         TerminalService::get_session_replay_snapshot(self, session_id).map_err(AppError::from)
     }
 
+    fn store_session_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint: TerminalCheckpoint,
+    ) -> AppResult<StoreCheckpointOutcome> {
+        TerminalService::store_session_checkpoint(self, session_id, checkpoint)
+    }
+
+    fn get_session_recovery_snapshot(
+        &self,
+        session_id: &str,
+    ) -> AppResult<Option<TerminalRecoverySnapshot>> {
+        TerminalService::get_session_recovery_snapshot(self, session_id)
+    }
+
+    fn ack_terminal_output(&self, session_id: &str, processed_end_seq: u64) {
+        let _ = TerminalService::ack_terminal_output(self, session_id, processed_end_seq);
+    }
+
+    fn apply_scrollback_setting(&self, scrollback_rows: u32) {
+        let _ = TerminalService::apply_scrollback_setting(self, scrollback_rows);
+    }
+
     fn find_session_id_by_launch_id(&self, launch_id: &str) -> AppResult<Option<String>> {
         Ok(TerminalService::find_session_id_by_launch_id(
             self, launch_id,
@@ -437,6 +566,14 @@ impl TerminalBackend for TerminalService {
         TerminalService::apply_hook_status(self, session_id, status);
         Ok(())
     }
+
+    fn terminal_link_context(&self, session_id: &str) -> AppResult<Option<TerminalLinkContext>> {
+        TerminalService::terminal_link_context(self, session_id)
+    }
+
+    fn automatic_write_authority(&self, _session_id: &str) -> AppResult<AutomaticWriteAuthority> {
+        Ok(AutomaticWriteAuthority::ExclusiveInProcess)
+    }
 }
 
 impl TerminalBackend for InProcessTerminalBackend {
@@ -444,8 +581,26 @@ impl TerminalBackend for InProcessTerminalBackend {
         <TerminalService as TerminalBackend>::create_session(self.service.as_ref(), request)
     }
 
+    fn create_session_with_outcome(
+        &self,
+        request: CreateSessionRequest,
+    ) -> AppResult<CreateSessionOutcome> {
+        <TerminalService as TerminalBackend>::create_session_with_outcome(
+            self.service.as_ref(),
+            request,
+        )
+    }
+
     fn write(&self, session_id: &str, data: &str) -> AppResult<()> {
         <TerminalService as TerminalBackend>::write(self.service.as_ref(), session_id, data)
+    }
+
+    fn set_shared_mcp_url_override(&self, urls: Option<HashMap<String, String>>) {
+        self.service.set_shared_mcp_url_override(urls);
+    }
+
+    fn write_reply(&self, session_id: &str, data: &str) -> AppResult<()> {
+        <TerminalService as TerminalBackend>::write_reply(self.service.as_ref(), session_id, data)
     }
 
     fn submit_text_to_session(&self, session_id: &str, text: &str) -> AppResult<()> {
@@ -506,6 +661,28 @@ impl TerminalBackend for InProcessTerminalBackend {
         )
     }
 
+    fn store_session_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint: TerminalCheckpoint,
+    ) -> AppResult<StoreCheckpointOutcome> {
+        <TerminalService as TerminalBackend>::store_session_checkpoint(
+            self.service.as_ref(),
+            session_id,
+            checkpoint,
+        )
+    }
+
+    fn get_session_recovery_snapshot(
+        &self,
+        session_id: &str,
+    ) -> AppResult<Option<TerminalRecoverySnapshot>> {
+        <TerminalService as TerminalBackend>::get_session_recovery_snapshot(
+            self.service.as_ref(),
+            session_id,
+        )
+    }
+
     fn find_session_id_by_launch_id(&self, launch_id: &str) -> AppResult<Option<String>> {
         <TerminalService as TerminalBackend>::find_session_id_by_launch_id(
             self.service.as_ref(),
@@ -519,6 +696,14 @@ impl TerminalBackend for InProcessTerminalBackend {
             session_id,
             status,
         )
+    }
+
+    fn terminal_link_context(&self, session_id: &str) -> AppResult<Option<TerminalLinkContext>> {
+        self.service.terminal_link_context(session_id)
+    }
+
+    fn automatic_write_authority(&self, _session_id: &str) -> AppResult<AutomaticWriteAuthority> {
+        Ok(AutomaticWriteAuthority::ExclusiveInProcess)
     }
 }
 
@@ -555,6 +740,12 @@ impl TerminalBackend for DaemonTerminalBackend {
 
     fn write(&self, session_id: &str, data: &str) -> AppResult<()> {
         self.client.write_session(session_id, data)
+    }
+
+    fn write_reply(&self, session_id: &str, data: &str) -> AppResult<()> {
+        // 会话在 daemon 进程，ECHO 只能由持有 PTY 的那一侧判定，这里只负责把来源带过去。
+        self.client
+            .write_session_with_source(session_id, data, Some("system"))
     }
 
     fn submit_text_to_session(&self, session_id: &str, text: &str) -> AppResult<()> {
@@ -595,12 +786,57 @@ impl TerminalBackend for DaemonTerminalBackend {
         self.client.claims_supported()
     }
 
+    fn automatic_write_authority(&self, session_id: &str) -> AppResult<AutomaticWriteAuthority> {
+        if !self.client.claims_supported() {
+            return Ok(AutomaticWriteAuthority::Unavailable);
+        }
+
+        let locally_owned = self
+            .owned_sessions
+            .lock()
+            .ok()
+            .is_some_and(|owned| owned.contains_key(session_id));
+        if !locally_owned {
+            return Ok(AutomaticWriteAuthority::Unavailable);
+        }
+
+        let live_session = self
+            .client
+            .get_session_status(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|status| !status.status.is_terminal());
+        if !live_session {
+            return Ok(AutomaticWriteAuthority::Unavailable);
+        }
+
+        Ok(AutomaticWriteAuthority::EnforcedLease {
+            owner_instance_id: self.client.instance_id().to_string(),
+        })
+    }
+
     fn adoption_snapshot(&self) -> AppResult<TerminalAdoptionSnapshot> {
         self.client.adoption_snapshot()
     }
 
     fn session_provenance(&self, session_id: &str) -> AppResult<Option<TerminalSessionProvenance>> {
         self.client.get_session_provenance(session_id)
+    }
+
+    fn terminal_link_context(&self, session_id: &str) -> AppResult<Option<TerminalLinkContext>> {
+        let Some(status) = self.client.get_session_status(session_id)? else {
+            return Ok(None);
+        };
+        if status.status.is_terminal() {
+            return Ok(None);
+        }
+        Ok(self
+            .client
+            .get_session_provenance(session_id)?
+            .map(|provenance| TerminalLinkContext {
+                project_path: provenance.project_path,
+                runtime_kind: provenance.runtime_kind,
+            }))
     }
 
     fn kill_with_reason(&self, session_id: &str, reason: KillReason) -> AppResult<()> {
@@ -636,6 +872,25 @@ impl TerminalBackend for DaemonTerminalBackend {
         self.client.get_session_replay_snapshot(session_id)
     }
 
+    fn store_session_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint: TerminalCheckpoint,
+    ) -> AppResult<StoreCheckpointOutcome> {
+        // 转发 daemon REST（M3b-2）。旧 daemon 无此路由时 client 返回
+        // CHECKPOINT_UNSUPPORTED 结构化错误，供前端 capability 探测关断。
+        self.client.upload_checkpoint(session_id, &checkpoint)
+    }
+
+    fn get_session_recovery_snapshot(
+        &self,
+        session_id: &str,
+    ) -> AppResult<Option<TerminalRecoverySnapshot>> {
+        // 转发 daemon REST（M3b-3）。旧 daemon 缺路由 → CHECKPOINT_UNSUPPORTED，
+        // 命令层回落旧 replay snapshot 包装成纯 delta 形状。
+        self.client.get_session_recovery_snapshot(session_id)
+    }
+
     fn find_session_id_by_launch_id(&self, launch_id: &str) -> AppResult<Option<String>> {
         self.client.find_session_id_by_launch_id(launch_id)
     }
@@ -651,14 +906,22 @@ impl TerminalBackend for DaemonTerminalBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::Duration;
 
+    use cc_cli_adapters::CliToolRegistry;
+
     use crate::models::{CliTool, TerminalBufferMode};
     use crate::services::terminal_service::SessionStatus;
+    use crate::services::{
+        ProjectCliHooksService, ProviderService, SettingsService, SshCredentialService,
+        TerminalService,
+    };
+    use crate::utils::AppPaths;
 
     use super::*;
 
@@ -671,28 +934,34 @@ mod tests {
     }
 
     fn spawn_response_server(response: String) -> (SocketAddr, mpsc::Receiver<String>) {
+        spawn_response_sequence(vec![response])
+    }
+
+    fn spawn_response_sequence(responses: Vec<String>) -> (SocketAddr, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let addr = listener.local_addr().expect("local addr");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept client");
-            let mut request_bytes = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            loop {
-                let n = stream.read(&mut chunk).expect("read request");
-                if n == 0 {
-                    break;
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let mut request_bytes = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    let n = stream.read(&mut chunk).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    request_bytes.extend_from_slice(&chunk[..n]);
+                    if request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
                 }
-                request_bytes.extend_from_slice(&chunk[..n]);
-                if request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
+                let request = String::from_utf8(request_bytes).expect("utf8 request");
+                tx.send(request).ok();
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
             }
-            let request = String::from_utf8(request_bytes).expect("utf8 request");
-            tx.send(request).ok();
-            stream
-                .write_all(response.as_bytes())
-                .expect("write response");
         });
         (addr, rx)
     }
@@ -702,6 +971,127 @@ mod tests {
             TerminalDaemonClient::new(addr.to_string(), "secret")
                 .with_timeout(Duration::from_secs(1)),
         )
+    }
+
+    fn in_process_backend_for_test() -> (
+        InProcessTerminalBackend,
+        Arc<TerminalService>,
+        tempfile::TempDir,
+    ) {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let app_paths = Arc::new(AppPaths::new(Some(
+            temp_dir.path().to_string_lossy().to_string(),
+        )));
+        let cli_registry = Arc::new(CliToolRegistry::new());
+        let service = Arc::new(TerminalService::new(
+            Arc::new(SettingsService::new()),
+            Arc::new(ProviderService::new(app_paths.providers_path())),
+            app_paths,
+            cli_registry.clone(),
+            Arc::new(ProjectCliHooksService::new(cli_registry)),
+            Arc::new(SshCredentialService::new_memory()),
+        ));
+        (
+            InProcessTerminalBackend::new(service.clone()),
+            service,
+            temp_dir,
+        )
+    }
+
+    #[test]
+    fn in_process_backend_forwards_shared_mcp_url_override() {
+        let (backend, service, _temp_dir) = in_process_backend_for_test();
+        let urls = HashMap::from([(
+            "wechat".to_string(),
+            "http://127.0.0.1:3100/mcp".to_string(),
+        )]);
+
+        <InProcessTerminalBackend as TerminalBackend>::set_shared_mcp_url_override(
+            &backend,
+            Some(urls.clone()),
+        );
+        assert_eq!(service.shared_mcp_url_override_for_test(), Some(urls));
+
+        <InProcessTerminalBackend as TerminalBackend>::set_shared_mcp_url_override(&backend, None);
+        assert_eq!(service.shared_mcp_url_override_for_test(), None);
+    }
+
+    fn daemon_status_response(claims_supported: Option<bool>) -> String {
+        let claims_supported = claims_supported
+            .map(|value| format!(r#", "claimsSupported":{value}"#))
+            .unwrap_or_default();
+        http_json_response(
+            "200 OK",
+            &format!(
+                r#"{{"status":"ok","version":"test","pid":1,"addr":"127.0.0.1:0","startedAt":1,"sessionCount":1{claims_supported}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn daemon_automatic_write_authority_fails_closed_for_legacy_daemon() {
+        let (addr, _) = spawn_response_server(daemon_status_response(None));
+        let backend = backend_for(addr);
+        backend.remember_owned("s1");
+
+        assert_eq!(
+            backend
+                .automatic_write_authority("s1")
+                .expect("authority query"),
+            AutomaticWriteAuthority::Unavailable
+        );
+    }
+
+    #[test]
+    fn daemon_automatic_write_authority_requires_local_owned_lease() {
+        let (addr, _) = spawn_response_server(daemon_status_response(Some(true)));
+        let backend = backend_for(addr);
+
+        assert_eq!(
+            backend
+                .automatic_write_authority("s1")
+                .expect("authority query"),
+            AutomaticWriteAuthority::Unavailable
+        );
+    }
+
+    #[test]
+    fn daemon_automatic_write_authority_reports_enforced_owned_lease() {
+        let live_session =
+            r#"{"sessionId":"s1","status":"idle","lastOutputAt":10,"pid":42,"updatedAt":20}"#;
+        let (addr, _) = spawn_response_sequence(vec![
+            daemon_status_response(Some(true)),
+            http_json_response("200 OK", live_session),
+        ]);
+        let backend = backend_for(addr);
+        backend.remember_owned("s1");
+
+        assert_eq!(
+            backend
+                .automatic_write_authority("s1")
+                .expect("authority query"),
+            AutomaticWriteAuthority::EnforcedLease {
+                owner_instance_id: backend.client.instance_id().to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn daemon_automatic_write_authority_rejects_exited_session() {
+        let exited_session = r#"{"sessionId":"s1","status":"exited","lastOutputAt":10,"pid":42,"exitCode":0,"updatedAt":20}"#;
+        let (addr, _) = spawn_response_sequence(vec![
+            daemon_status_response(Some(true)),
+            http_json_response("200 OK", exited_session),
+        ]);
+        let backend = backend_for(addr);
+        backend.remember_owned("s1");
+
+        assert_eq!(
+            backend
+                .automatic_write_authority("s1")
+                .expect("authority query"),
+            AutomaticWriteAuthority::Unavailable
+        );
     }
 
     fn create_request() -> CreateSessionRequest {
@@ -808,5 +1198,119 @@ mod tests {
             .expect("result");
 
         assert!(snapshot.is_none());
+    }
+
+    #[test]
+    fn daemon_backend_derives_terminal_link_context_from_provenance() {
+        let status =
+            r#"{"sessionId":"s1","status":"idle","lastOutputAt":10,"pid":42,"updatedAt":20}"#;
+        let provenance = r#"{"sessionId":"s1","daemonGeneration":42,"birthNonce":"birth-1","projectPath":"C:/repo","runtimeKind":"wsl","cliTool":"codex","createdAtMs":100}"#;
+        let (addr, rx) = spawn_response_sequence(vec![
+            http_json_response("200 OK", status),
+            http_json_response("200 OK", provenance),
+        ]);
+        let backend = backend_for(addr);
+
+        let context = backend
+            .terminal_link_context("s1")
+            .expect("context query")
+            .expect("provenance context");
+
+        assert_eq!(context.project_path, "C:/repo");
+        assert_eq!(context.runtime_kind, "wsl");
+        assert!(rx
+            .recv()
+            .expect("status request")
+            .starts_with("GET /api/sessions/s1/status HTTP/1.1"));
+        assert!(rx
+            .recv()
+            .expect("provenance request")
+            .starts_with("GET /api/sessions/s1/provenance HTTP/1.1"));
+    }
+
+    #[test]
+    fn daemon_backend_fails_closed_without_provenance() {
+        let status =
+            r#"{"sessionId":"s1","status":"idle","lastOutputAt":10,"pid":42,"updatedAt":20}"#;
+        let (addr, _) = spawn_response_sequence(vec![
+            http_json_response("200 OK", status),
+            http_json_response(
+                "404 Not Found",
+                r#"{"code":"NOT_FOUND","message":"Session not found"}"#,
+            ),
+        ]);
+        let backend = backend_for(addr);
+
+        assert!(backend
+            .terminal_link_context("missing")
+            .expect("context query")
+            .is_none());
+    }
+
+    /// 覆写守卫：trait 默认实现是 `Err("checkpoint not supported")`，
+    /// 忘了覆写不会编译报错——只会让 daemon 模式下的 checkpoint 恢复静默退化成
+    /// 「这个后端不支持」，全量重放，无任何报错。两个覆写各钉一条转发证据。
+    #[test]
+    fn daemon_backend_forwards_recovery_snapshot_instead_of_defaulting_to_unsupported() {
+        let body = r#"{"checkpoint":null,"delta":"TAIL","bufferMode":"normal","endSeq":9,"checkpointEpoch":7}"#;
+        let (addr, rx) = spawn_response_server(http_json_response("200 OK", body));
+        let backend = backend_for(addr);
+
+        let snapshot = backend
+            .get_session_recovery_snapshot("s1")
+            .expect("must not fall through to the unsupported default")
+            .expect("present snapshot");
+
+        assert_eq!(snapshot.delta, "TAIL");
+        assert_eq!(snapshot.end_seq, 9);
+        assert!(rx
+            .recv()
+            .expect("captured request")
+            .starts_with("GET /api/sessions/s1/recovery-snapshot HTTP/1.1"));
+    }
+
+    #[test]
+    fn daemon_backend_forwards_checkpoint_upload_instead_of_defaulting_to_unsupported() {
+        let (addr, rx) = spawn_response_server(http_json_response(
+            "200 OK",
+            r#"{"accepted":true,"anchorSeq":5}"#,
+        ));
+        let backend = backend_for(addr);
+
+        let outcome = backend
+            .store_session_checkpoint(
+                "s1",
+                TerminalCheckpoint {
+                    checkpoint_epoch: 7,
+                    anchor_seq: 5,
+                    snapshot_ansi: "PHOTO".to_string(),
+                    buffer_mode: TerminalBufferMode::Normal,
+                    cols: 80,
+                    rows: 24,
+                    checkpointed_at_ms: 1,
+                },
+            )
+            .expect("must not fall through to the unsupported default");
+
+        assert_eq!(outcome, StoreCheckpointOutcome::Accepted { anchor_seq: 5 });
+        let request = rx.recv().expect("captured request");
+        assert!(request.starts_with("POST /api/sessions/s1/checkpoint HTTP/1.1"));
+        assert!(request.contains("\"snapshotAnsi\":\"PHOTO\""));
+    }
+
+    #[test]
+    fn daemon_backend_fails_closed_for_exited_sessions() {
+        let status = r#"{"sessionId":"s1","status":"exited","lastOutputAt":10,"pid":42,"exitCode":0,"updatedAt":20}"#;
+        let (addr, rx) = spawn_response_server(http_json_response("200 OK", status));
+        let backend = backend_for(addr);
+
+        assert!(backend
+            .terminal_link_context("s1")
+            .expect("context query")
+            .is_none());
+        assert!(rx
+            .recv()
+            .expect("status request")
+            .starts_with("GET /api/sessions/s1/status HTTP/1.1"));
     }
 }

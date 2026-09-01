@@ -6,10 +6,10 @@ import type { PaneNode, Panel, Tab } from "@/types";
 import type { PanesDraft, PanesState, TabAcrossLayoutsLocation } from "./panesStoreTypes";
 import {
   eachLayoutTree,
-  isStarredLayout,
   resolveLayoutWriteTarget,
 } from "./paneLayoutHelpers";
-import { collectPanels, findPane, generateId } from "./paneTreeHelpers";
+import { collectPanels, findPane } from "@/lib/paneTree";
+import { createTabOfType } from "@/lib/tabLifecycle/tabFactory";
 import { useActivityBarStore } from "./useActivityBarStore";
 import { useEditorTabsStore } from "./useEditorTabsStore";
 
@@ -58,7 +58,6 @@ export function findEditorTabByPathAcrossLayouts(
 interface EditorHostStore extends PanesState {
   selectTab: (paneId: string, tabId: string) => void;
   switchLayout: (layoutId: string) => void;
-  closeTab: (paneId: string, tabId: string) => void;
 }
 
 export function createEditorTabActions(
@@ -132,15 +131,7 @@ export function createEditorTabActions(
         const basePane = findPane(target.tree, fallbackPaneId);
         const pane = basePane?.type === "panel" ? basePane : collectPanels(target.tree)[0];
         if (pane?.type !== "panel") return;
-        const newTab: Tab = {
-          id: generateId("tab"),
-          title,
-          contentType: "editor",
-          projectId: "",
-          projectPath,
-          sessionId: null,
-          filePath,
-        };
+        const newTab = createTabOfType("editor", { title, projectPath, filePath });
         pane.tabs.push(newTab);
         pane.activeTabId = newTab.id;
         // 非当前布局：把落点记进该布局的 activePaneId，用户切过去就能看到这个文件
@@ -150,29 +141,23 @@ export function createEditorTabActions(
     },
 
     closeEditorTabsByPath: (filePath) => {
-      // 当前布局：走 closeTab（保持 activeTab 收敛等既有语义）
-      for (const panel of collectPanels(get().rootPane)) {
-        const tab = panel.tabs.find(
-          (t) => t.contentType === "editor" && t.filePath === filePath,
-        );
-        if (tab) get().closeTab(panel.id, tab.id);
-      }
-      // 其他布局：直接从各自布局树移除
-      set((state) => {
-        for (const layout of state.layouts) {
-          if (layout.id === state.currentLayoutId || isStarredLayout(layout)) continue;
-          for (const panel of collectPanels(layout.rootPane)) {
-            const idx = panel.tabs.findIndex(
-              (t) => t.contentType === "editor" && t.filePath === filePath,
-            );
-            if (idx === -1) continue;
-            panel.tabs.splice(idx, 1);
-            if (panel.activeTabId && !panel.tabs.some((t) => t.id === panel.activeTabId)) {
-              panel.activeTabId = panel.tabs[panel.tabs.length - 1]?.id ?? null;
+      // 两条路径合一。改道前当前布局走 closeTab、其他布局裸 splice
+      // 绕过一切语义（activeTabId 收敛口径都不同）——现在统一交给唯一销毁出口。
+      //
+      // reason=editor-path-close：不可否决（MCP 说文件已关，就是已关，不该弹框
+      // 拦住自动化流程）、无 PTY 可回收、不记撤销栈。星标布局维持跳过。
+      const state = get();
+      const tabIds: string[] = [];
+      eachLayoutTree(state, (_layout, tree: PaneNode) => {
+        for (const panel of collectPanels(tree)) {
+          for (const tab of panel.tabs) {
+            if (tab.contentType === "editor" && tab.filePath === filePath) {
+              tabIds.push(tab.id);
             }
           }
         }
       });
+      if (tabIds.length > 0) get().removeTabsInternal(tabIds, "editor-path-close");
     },
 
     listEditorTabsAcrossLayouts: () => {

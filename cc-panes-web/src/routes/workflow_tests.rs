@@ -155,6 +155,9 @@ fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
         spec_service: Arc::new(SpecService::new(spec_repo, todo_service)),
         task_binding_service: Arc::new(TaskBindingService::new(task_binding_repo)),
         launch_history_service,
+        media_service: Arc::new(cc_panes_core::services::MediaService::new(Arc::new(
+            cc_panes_core::repository::MediaRepository::new(db.clone()),
+        ))),
         layout_snapshot_service: Arc::new(LayoutSnapshotService::new(db.clone())),
         launch_profile_service,
         quick_command_service: Arc::new(cc_panes_core::services::QuickCommandService::new(
@@ -366,6 +369,7 @@ async fn task_binding_routes_match_core_service_operations() {
             todo_id: None,
             workspace_name: None,
             cli_tool: None,
+            worker_kind: None,
             metadata: None,
         }),
     )
@@ -446,6 +450,7 @@ async fn plan_collaboration_routes_match_core_service_operations() {
             tab_id: None,
             workspace_name: None,
             cli_tool: Some("codex".to_string()),
+            worker_kind: None,
             metadata: None,
         }),
     )

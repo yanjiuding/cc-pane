@@ -72,20 +72,25 @@ jobs:
         include:
           - platform: windows-latest
             label: windows-latest
+            platform_key: windows-x86_64
             args: --bundles nsis
           - platform: windows-latest
             label: windows-arm64
+            platform_key: windows-aarch64
             args: --bundles nsis --target aarch64-pc-windows-msvc
             rust_target: aarch64-pc-windows-msvc
           - platform: macos-latest
             label: macos-arm64
+            platform_key: darwin-aarch64
             args: --bundles app,dmg
           - platform: macos-latest
             label: macos-x86_64
+            platform_key: darwin-x86_64
             args: --bundles app,dmg --target x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
           - platform: ubuntu-24.04
             label: linux-amd64
+            platform_key: linux-x86_64
             args: --bundles deb appimage
     steps:
       - uses: actions/checkout@v4
@@ -123,6 +128,46 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # actions/cache 用 restore-keys 兜底会带回**旧版本**的 bundle 产物；
+      # 下面的 updater 工件收集按「有 .sig 伴生」扫描，不清掉会把陈旧工件
+      # 混进本次 latest.json。
+      - name: Clean stale bundle outputs from cache
+        shell: bash
+        run: rm -rf "${CARGO_TARGET_DIR}/release/bundle" "${CARGO_TARGET_DIR}"/*/release/bundle || true
+
+      # macOS 代码签名 + 公证：secrets 配置后自动生效（codesign→notarize→staple）。
+      # 必须"非空才导出"——GHA 里未配置的 secret 展开成**空字符串**而非未设置，
+      # tauri bundler 只查环境变量存在与否，拿空证书 security import 直接炸掉
+      # 构建（v0.12.1 首跑实测）。需要 Apple Developer 账号：APPLE_CERTIFICATE 为
+      # Developer ID Application 证书 .p12 的 base64；公证走 App Store Connect
+      # API Key 三件套。
+      - name: Enable macOS signing (only when secrets are configured)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          _APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          _APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: |
+          if [ -z "$_APPLE_CERTIFICATE" ]; then
+            echo "Apple signing secrets not configured; building unsigned."
+            exit 0
+          fi
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH; do
+            source_var="_${name}"
+            value="${!source_var}"
+            [ -n "$value" ] || continue
+            {
+              echo "${name}<<CCPANES_EOF"
+              printf '%s\n' "$value"
+              echo "CCPANES_EOF"
+            } >> "$GITHUB_ENV"
+          done
+          echo "Apple signing enabled."
+
       - name: Build and Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -141,16 +186,15 @@ jobs:
 
             由于应用未经 Apple 签名，macOS 可能提示"文件已损坏"或"无法验证开发者"。请使用以下任一方式解决：
 
-            **方式一：终端命令（推荐）**
+            **方式一：系统设置（全版本可用）**
+            先双击打开一次（会被拦截），然后打开"系统设置 → 隐私与安全性"，在底部找到被阻止的应用，点击"仍要打开"。
+
+            **方式二：终端命令**
             ```bash
             xattr -cr /Applications/CC-Panes.app
             ```
 
-            **方式二：右键打开**
-            在 Finder 中按住 Control 键点击（或右键点击）应用图标，选择"打开"，在弹出的对话框中点击"打开"。
-
-            **方式三：系统设置**
-            打开"系统设置 → 隐私与安全性"，在底部找到被阻止的应用，点击"仍要打开"。
+            > 注意：旧教程里的"右键 → 打开"绕过方式在 macOS 15 Sequoia 已被系统移除，请使用上面两种方式。
 
             ## Linux 安装说明
 
@@ -166,9 +210,133 @@ jobs:
             ./cc-panes_*.AppImage
             ```
           releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
+          # tag 含 `-`（如 v0.12.0-beta.1）自动标 prerelease：GitHub 的 releases/latest
+          # 排除 prerelease，稳定版用户的 updater（指向 latest/download/latest.json）
+          # 不会被推 beta——beta 只面向手动下载者。
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          # latest.json 绝不能由五个并行 job 各自生成上传：tauri-action 的
+          # merge 是无锁 read-modify-write，后完成者用旧快照覆盖先完成者
+          # （v0.12.1 实测线上清单只剩 linux + windows-arm64 两平台，
+          # v0.9.40 也曾丢 macOS 条目、靠 backfill-macos-updater.yml 手工补救）。
+          # 各 job 只产出元数据工件，由下面串行的 publish-updater-json 聚合。
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+      # 收集本平台 updater 工件（.sig 伴生文件判定），自行上传资产
+      # （macOS .app.tar.gz 无架构名会跨 job 同名互撞，脚本里按架构重命名），
+      # 元数据交给 publish-updater-json 聚合。
+      - name: Collect updater artifacts
+        shell: bash
+        env:
+          PLATFORM_KEY: ${{ matrix.platform_key }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export VERSION="${GITHUB_REF#refs/tags/v}"
+          node .github/scripts/collect-updater-metadata.mjs
+          gh release upload "v${VERSION}" updater-upload/* --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload updater metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-${{ matrix.platform_key }}
+          path: updater-metadata/*.json
+
+  # latest.json 的唯一写者：等全部 build job 收尾后从元数据从零构建。
+  # 部分平台构建失败时仍发布残缺清单（已构建平台的用户不陪葬），
+  # 缺失平台打 ::warning:: 标注在 run 页面。
+  publish-updater-json:
+    name: Publish latest.json
+    runs-on: ubuntu-latest
+    needs: build
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download updater metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: updater-*
+          path: metadata
+
+      - name: Build and upload latest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          export TAG REPO="$GITHUB_REPOSITORY" VERSION="${TAG#v}"
+          gh release view "$TAG" --repo "$REPO" --json body --jq .body > release-body.txt
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' > release-assets.txt
+          node .github/scripts/merge-latest-json.mjs
+          gh release upload "$TAG" latest.json --clobber --repo "$REPO"
+          # tauri-action 可能把两个 mac job 未带架构名的 cc-panes.app.tar.gz
+          # 也传上来（内容取决于哪个 job 后完成，不可信）——清理掉
+          gh release delete-asset "$TAG" cc-panes.app.tar.gz --repo "$REPO" --yes 2>/dev/null || true
+          gh release delete-asset "$TAG" cc-panes.app.tar.gz.sig --repo "$REPO" --yes 2>/dev/null || true
+
+  windows-portable:
+    name: Package Windows Portable
+    runs-on: windows-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - name: Extract tag version
+        id: tag
+        shell: bash
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+
+      # 绿色免安装版 = 已发布 x64 NSIS 安装包的原样解包重压缩（字节级同源，不重新构建）。
+      # needs: build 保证 release 与 setup.exe 已就绪。
+      - name: Download x64 setup from release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release download "v${{ steps.tag.outputs.version }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "cc-panes_${{ steps.tag.outputs.version }}_x64-setup.exe"
+
+      - name: Repackage as portable zip
+        shell: bash
+        run: |
+          VERSION="${{ steps.tag.outputs.version }}"
+          7z x "cc-panes_${VERSION}_x64-setup.exe" -oextracted -y > /dev/null
+          mkdir CC-Panes-Portable
+          cp -r extracted/binaries extracted/resources extracted/cc-panes.exe CC-Panes-Portable/
+          # NSIS 运行时插件目录不属于应用本体
+          cat > CC-Panes-Portable/README-portable.txt <<'EOF'
+          CC-Panes 绿色免安装版 / Portable Edition
+          ====================================================
+
+          使用方法：解压到任意目录，双击 cc-panes.exe 运行。
+
+          - 数据目录与安装版相同（%USERPROFILE%\.cc-panes\），
+            删除程序目录不会丢失数据。
+          - 与安装版共享数据目录与单实例锁，请勿同时运行已安装的 CC-Panes。
+          - 应用内自动更新对免安装版无效；升级方式：下载新版 zip 覆盖解压。
+          - Windows 10 若提示缺少 WebView2，请安装 Microsoft Edge WebView2 Runtime：
+            https://developer.microsoft.com/microsoft-edge/webview2/
+
+          Data directory: %USERPROFILE%\.cc-panes\ (same as the installer build).
+          Do not run alongside an installed copy. In-app auto-update does not
+          apply to the portable build - upgrade by extracting a newer zip.
+          EOF
+          7z a -tzip "cc-panes_${VERSION}_x64-portable.zip" CC-Panes-Portable -mx=7 > /dev/null
+          7z l "cc-panes_${VERSION}_x64-portable.zip" | tail -2
+
+      - name: Upload portable zip to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload "v${{ steps.tag.outputs.version }}" \
+            "cc-panes_${{ steps.tag.outputs.version }}_x64-portable.zip" \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
   mobile-apk:
     name: Build Mobile APK
@@ -207,8 +375,9 @@ jobs:
         run: |
           APK_NAME="cc-panes-mobile_${{ steps.tag.outputs.version }}.apk"
           cp cc-panes-mobile/build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
-          # tauri-action 的 build job 负责创建 release；这里等它就绪后上传（最多等 10 分钟）
-          for i in $(seq 1 60); do
+          # tauri-action 的 build job 负责创建 release；这里等它就绪后上传。
+          # 上限 30 分钟：实测 windows 构建 16 分钟+ 才发布 release，10 分钟等不到（v0.12.0-beta.1 失败一次）
+          for i in $(seq 1 180); do
             if gh release view "v${{ steps.tag.outputs.version }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               break
             fi

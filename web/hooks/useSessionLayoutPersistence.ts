@@ -3,6 +3,16 @@
 // 必须保持模块级单例，不要把它们改成 hook 内部 state。
 import { useEffect, useRef, useState } from "react";
 import { usePanesStore, useSettingsStore, useWorkspacesStore } from "@/stores";
+import {
+  abandonSnapshotKillCandidates,
+  collectSnapshotSessionIds,
+  finalizeSnapshotWouldKill,
+  performSnapshotApplyKills,
+} from "@/stores/snapshotSessionDiff";
+import {
+  collectReferencedSessionIdsAcrossSources,
+  isSweepUnsafeForMultiClient,
+} from "@/hooks/sessionReferenceCollector";
 import { sessionRestoreService, layoutSnapshotService, terminalService } from "@/services";
 import { getCurrentWindowIfTauri, isTauriRuntime } from "@/services/runtime";
 import { waitForDesktopRuntime, resolveRuntimeKind } from "@/utils/desktopRuntime";
@@ -173,6 +183,27 @@ export function useStartupTerminalRestoreBarrier(): boolean {
         if (!cancelled) {
           setReady(true);
           setTimeout(() => void runBackgroundLayoutRestore(), 0);
+          // 陈旧输出 GC（docs/86 B2）：延迟到恢复 settle 后跑，保护集 =
+          // 快照/树引用（含 savedSessionId）∪ 共享引用集。任一来源不可达就
+          // 放弃本轮——保护集残缺只会放大删除面。
+          setTimeout(() => {
+            void (async () => {
+              try {
+                const protect = new Set(
+                  collectSnapshotSessionIds(usePanesStore.getState()),
+                );
+                for (const id of await collectReferencedSessionIdsAcrossSources()) {
+                  protect.add(id);
+                }
+                const removed = await sessionRestoreService.pruneStaleOutputs([...protect]);
+                if (removed > 0) {
+                  console.info(`[SessionRestore] Pruned ${removed} stale output files`);
+                }
+              } catch (error) {
+                console.warn("[SessionRestore] Stale output prune skipped:", error);
+              }
+            })();
+          }, 30_000);
         }
       }
     })();
@@ -275,7 +306,43 @@ export function useSharedLayoutSnapshotSync(): void {
             autoAdopt: Boolean(
               useSettingsStore.getState().settings?.terminal.autoAdoptDaemonSessions,
             ),
-          }).then(() => runBackgroundLayoutRestore());
+          })
+            .then(() => runBackgroundLayoutRestore())
+            .then(async () => {
+              // 杀决策后置：收养已 settle，按当前树引用 ∪ 共享引用集
+              // （SelfChat/runner/task binding，与孤儿 GC 同源）∪ 后端活会话
+              // 复核 apply 时登记的候选杀集。任一保护集来源不可达都放弃本轮
+              // ——少一路保护集只会**放大**杀集，方向与「宁可不杀」相反。
+              const state = usePanesStore.getState();
+              const protect = new Set(collectSnapshotSessionIds(state));
+              let live: Set<string>;
+              try {
+                const statuses = await terminalService.getAllStatus();
+                live = new Set(statuses.map((s) => s.sessionId));
+              } catch {
+                abandonSnapshotKillCandidates("backend-unreachable");
+                return;
+              }
+              try {
+                for (const id of await collectReferencedSessionIdsAcrossSources()) {
+                  protect.add(id);
+                }
+              } catch {
+                abandonSnapshotKillCandidates("reference-sources-unreachable");
+                return;
+              }
+              const finalKill = finalizeSnapshotWouldKill(protect, live);
+              const killEnabled = Boolean(
+                useSettingsStore.getState().settings?.terminal.snapshotApplyKillEnabled,
+              );
+              if (finalKill.length === 0 || !killEnabled) return;
+              // 真杀前的多实例守卫：共享 daemon 时别端 tab 不可见，差集必然算多
+              if (await isSweepUnsafeForMultiClient("[destroy] snapshot-apply")) return;
+              await performSnapshotApplyKills(finalKill, {
+                enabled: killEnabled,
+                killSession: (id, reason) => terminalService.killSession(id, reason),
+              });
+            });
         }).catch((error) => {
           console.warn("[LayoutSnapshot] Failed to poll shared layout:", error);
         });

@@ -7,6 +7,7 @@
  */
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { recordTerminalInputActivity } from "./terminalInputActivity";
 import type {
   CreateSessionRequest,
   ResizeRequest,
@@ -18,28 +19,29 @@ import type {
   TerminalSessionOutput,
   TerminalAdoptionSnapshot,
 } from "@/types";
+import { invalidateSeq, noteReceived } from "@/components/panes/terminalOutputSeqTracker";
+import { deliverTerminalDataWithDeferredCredit } from "@/components/panes/terminalDeliveryCredit";
+import { noteOutputConsumed } from "./terminalOutputAck";
+import {
+  appendPendingOutput, clearAllPendingOutput, clearPendingOutput,
+  consumeLatchedDesync, pendingChunkCount, takePendingOutput,
+} from "./terminalPendingBufferPolicy";
 import { checkEnvironment } from "./environmentService";
 import { usageStatsService } from "./usageStatsService";
 import { apiDelete, apiGet, apiJson, invokeOrApi, isTauriRuntime } from "./apiClient";
 import { waitForTerminalRestoreBarrier } from "./terminalRestoreBarrier";
 import { cancelTerminalLaunch, isTerminalReclaimKillReason, withTerminalLaunchDeadline } from "./terminalLaunchDeadline";
 import {
-  addSubscriber,
-  assertCreateSessionRequest,
-  compactCreateSessionRequest,
-  countTerminalInputChars,
-  debugTerminalService,
-  isSessionClaimedError,
-  isWebSocketDesyncMessage,
-  parseWebSocketOutput,
-  removeSubscriber,
-  summarizeTerminalInput,
+  addSubscriber, assertCreateSessionRequest, compactCreateSessionRequest,
+  countTerminalInputChars, debugTerminalService, disposeTerminalSessionResources,
+  isSessionClaimedError, isWebSocketDesyncMessage, parseWebSocketOutput,
+  removeSubscriber, splitInputRunsBySource, summarizeTerminalInput,
 } from "./terminalServiceShared";
 export { isSessionClaimedError };import type {
   TerminalBackendClientInfo,
   TerminalInputQueue,
   TerminalReplaySnapshot,
-  TerminalWriteOptions,
+  TerminalWriteOptions, TerminalWriteSource,
 } from "./terminalServiceShared";
 export type {
   TerminalBackendClientInfo,
@@ -48,22 +50,32 @@ export type {
   TerminalWriteSource,
 } from "./terminalServiceShared";
 
-/** 把输出分发给该 session 的全部订阅者；无订阅者时返回 false。 */
-function dispatchOutput(sessionId: string, data: string): boolean {
+/** 把输出分发给该 session 的全部订阅者；无订阅者时返回 false。带 endSeq 时先记 received——无订阅（进 pendingBuffers）也算已接收（M3b-2 seq 记账）。 */
+function dispatchOutput(sessionId: string, data: string, endSeq?: number): boolean {
+  if (typeof endSeq === "number") noteReceived(sessionId, endSeq);
   const set = outputCallbacks.get(sessionId);
   if (!set || set.size === 0) return false;
-  for (const callback of set) callback(data);
+  // 信用等**全部**视图消化完才归还（星标镜像 = 同一 PTY 的第二个 xterm，完成顺序
+  // 不定）。只按最快的那个回执会低报背压，慢视图的积压对上游隐形。
+  deliverTerminalDataWithDeferredCredit(
+    () => noteOutputConsumed(sessionId, endSeq, data.length),
+    () => {
+      for (const callback of set) (endSeq === undefined ? callback(data) : callback(data, endSeq));
+    },
+  );
   return true;
 }
 
 function dispatchExit(sessionId: string, exitCode: number): void {
+  disposeTerminalSessionResources(sessionId);
   const set = exitCallbacks.get(sessionId);
   if (!set) return;
   for (const callback of set) callback(exitCode);
 }
 
-/** desync 契约：中段输出永久缺失，订阅方必须丢弃画面走 snapshot 重放（否则花屏）。 */
+/** desync 契约：中段输出永久缺失，订阅方必须丢弃画面走 snapshot 重放（否则花屏）。seq 记账同点作废（禁拍直到统一恢复 reanchor，M3b-2）。 */
 function dispatchDesync(sessionId: string): void {
+  invalidateSeq(sessionId);
   const set = desyncCallbacks.get(sessionId);
   if (!set) return;
   for (const callback of set) callback();
@@ -81,15 +93,13 @@ function maybeCloseWebSocket(sessionId: string): void {
 // 每个 session 一组订阅者（Set）：同一会话可被多个视图同时渲染
 // （星标镜像 = 同一 PTY 的第二视图），事件按 Set 广播分发。
 
-const outputCallbacks = new Map<string, Set<(data: string) => void>>();
+const outputCallbacks = new Map<string, Set<(data: string, endSeq?: number) => void>>();
 const exitCallbacks = new Map<string, Set<(exitCode: number) => void>>();
 const desyncCallbacks = new Map<string, Set<() => void>>();
-const pendingBuffers = new Map<string, string[]>();
 const webSockets = new Map<string, WebSocket>();
 const inputQueues = new Map<string, TerminalInputQueue>();
 /** 已 kill 的 session ID 集合，用于事件监听器跳过已死 session */
 export const killedSessions = new Set<string>();
-const MAX_PENDING_CHUNKS = 1000;
 const INPUT_BATCH_DELAY_MS = 8;
 let listenersInitialized = false;
 let unlistenOutput: UnlistenFn | null = null;
@@ -99,7 +109,7 @@ let unlistenClaimLost: UnlistenFn | null = null;
 let unlistenDesync: UnlistenFn | null = null;
 let cachedBackendClientInfo: TerminalBackendClientInfo | null = null;
 
-function enqueueTerminalInput(sessionId: string, data: string, traceId?: number): Promise<void> {
+function enqueueTerminalInput(sessionId: string, data: string, source: TerminalWriteSource, traceId?: number): Promise<void> {
   if (data.length === 0) return Promise.resolve();
 
   let queue = inputQueues.get(sessionId);
@@ -114,7 +124,7 @@ function enqueueTerminalInput(sessionId: string, data: string, traceId?: number)
   }
 
   const result = new Promise<void>((resolve, reject) => {
-    queue.pending.push({ data, traceId, resolve, reject });
+    queue.pending.push({ data, source, traceId, resolve, reject });
     debugTerminalService("input.queue.enqueue", {
       sessionId,
       traceId: traceId ?? null,
@@ -149,7 +159,7 @@ async function flushTerminalInputQueue(sessionId: string): Promise<void> {
     data: summarizeTerminalInput(data),
   });
   try {
-    await writeTerminalInputNow(sessionId, data);
+    for (const run of splitInputRunsBySource(batch)) await writeTerminalInputNow(sessionId, run.items.map((i) => i.data).join(""), run.source);
     debugTerminalService("input.queue.flush.ok", {
       sessionId,
       traceIds,
@@ -222,14 +232,14 @@ function notifySessionClaimLost(sessionId: string): void {
   });
 }
 
-async function writeTerminalInputNow(sessionId: string, data: string): Promise<void> {
+async function writeTerminalInputNow(sessionId: string, data: string, source: TerminalWriteSource): Promise<void> {
   debugTerminalService("input.ipc.write.begin", {
     sessionId,
     data: summarizeTerminalInput(data),
   });
   try {
-    await invokeOrApi<void>("write_terminal", { sessionId, data }, () =>
-      apiJson<void>(`/api/sessions/${encodeURIComponent(sessionId)}/write`, "POST", { data }),
+    await invokeOrApi<void>("write_terminal", { sessionId, data, source }, () =>
+      apiJson<void>(`/api/sessions/${encodeURIComponent(sessionId)}/write`, "POST", { data, source }),
     );
   } catch (error) {
     if (isSessionClaimedError(error)) notifySessionClaimLost(sessionId);
@@ -250,26 +260,20 @@ export async function ensureListeners(): Promise<void> {
 
   const webviewWindow = getCurrentWebview();
 
-  unlistenOutput = await webviewWindow.listen<{ sessionId: string; data: string }>(
+  unlistenOutput = await webviewWindow.listen<{ sessionId: string; data: string; endSeq?: number }>(
     "terminal-output",
     (event) => {
-      const { sessionId, data } = event.payload;
+      const { sessionId, data, endSeq } = event.payload;
       if (killedSessions.has(sessionId)) return;
-      if (!dispatchOutput(sessionId, data)) {
-        // 回调未注册 — 缓冲等待 flush
+      if (!dispatchOutput(sessionId, data, endSeq)) {
+        // 回调未注册 — 缓冲等待 flush；溢出走 desync 而非切断 VT 流（B-2）
         debugTerminalService("output.buffered", {
           sessionId,
           dataLength: data.length,
-          pendingChunks: pendingBuffers.get(sessionId)?.length ?? 0,
+          pendingChunks: pendingChunkCount(sessionId),
         });
-        const buf = pendingBuffers.get(sessionId);
-        if (buf) {
-          if (buf.length >= MAX_PENDING_CHUNKS) {
-            buf.splice(0, buf.length - MAX_PENDING_CHUNKS / 2);
-          }
-          buf.push(data);
-        } else {
-          pendingBuffers.set(sessionId, [data]);
+        if (appendPendingOutput(sessionId, data, endSeq) === "overflowed") {
+          dispatchDesync(sessionId);
         }
       }
     }
@@ -305,6 +309,7 @@ export async function ensureListeners(): Promise<void> {
       // 延迟 import 避免循环依赖
       const { usePanesStore } = await import("@/stores/usePanesStore");
       usePanesStore.getState().closeTabBySessionId(sessionId);
+      disposeTerminalSessionResources(sessionId);
     }
   );
 
@@ -340,7 +345,7 @@ if (import.meta.hot) {
     outputCallbacks.clear();
     exitCallbacks.clear();
     desyncCallbacks.clear();
-    pendingBuffers.clear();
+    clearAllPendingOutput();
     for (const sessionId of Array.from(inputQueues.keys())) clearTerminalInputQueue(sessionId);
     killedSessions.clear();
     for (const socket of webSockets.values()) socket.close();
@@ -355,7 +360,7 @@ export function _resetListenersForTest(): void {
   outputCallbacks.clear();
   exitCallbacks.clear();
   desyncCallbacks.clear();
-  pendingBuffers.clear();
+  clearAllPendingOutput();
   for (const sessionId of Array.from(inputQueues.keys())) clearTerminalInputQueue(sessionId);
   killedSessions.clear();
   listenersInitialized = false;
@@ -390,17 +395,11 @@ function ensureWebSocket(sessionId: string): void {
       dispatchDesync(sessionId);
       return;
     }
-    const data = parseWebSocketOutput(event.data);
+    const { data, endSeq } = parseWebSocketOutput(event.data);
     if (!data) return;
-    if (dispatchOutput(sessionId, data)) return;
-    const buf = pendingBuffers.get(sessionId);
-    if (buf) {
-      if (buf.length >= MAX_PENDING_CHUNKS) {
-        buf.splice(0, buf.length - MAX_PENDING_CHUNKS / 2);
-      }
-      buf.push(data);
-    } else {
-      pendingBuffers.set(sessionId, [data]);
+    if (dispatchOutput(sessionId, data, endSeq)) return;
+    if (appendPendingOutput(sessionId, data, endSeq) === "overflowed") {
+      dispatchDesync(sessionId);
     }
   };
 
@@ -452,7 +451,7 @@ export const terminalService = {
       () => apiGet<TerminalAdoptionSnapshot>("/api/sessions/adoption-snapshot"),
     );
     cachedBackendClientInfo = {
-      mode: "daemon",
+      mode: cachedBackendClientInfo?.mode ?? "daemon",
       claimsSupported: snapshot.claimsSupported,
       daemonGeneration: snapshot.daemonGeneration,
       instanceId: snapshot.ownerInstanceId,
@@ -484,7 +483,7 @@ export const terminalService = {
         "create_terminal_session",
         { request: compactRequest },
         async () => {
-          const response = await apiJson<{ sessionId: string }>(
+          const response = await apiJson<{ sessionId: string; resolvedModelId?: string | null }>(
             "/api/sessions",
             "POST",
             compactRequest,
@@ -504,12 +503,13 @@ export const terminalService = {
     options: TerminalWriteOptions = { source: "user-keyboard" },
   ): Promise<void> {
     const source = options.source ?? "user-keyboard";
-    await enqueueTerminalInput(sessionId, data, options.traceId);
+    await enqueueTerminalInput(sessionId, data, source, options.traceId);
     if (source === "user-keyboard") {
       const charCount = countTerminalInputChars(data);
       void usageStatsService.recordInputChars(sessionId, charCount).catch((error) => {
         console.warn("Failed to record terminal input chars:", error);
       });
+      recordTerminalInputActivity(sessionId);
     }
   },
 
@@ -570,15 +570,14 @@ export const terminalService = {
     );
   },
 
-  async getReplaySnapshot(sessionId: string): Promise<TerminalReplaySnapshot | null> {
+  /** @internal 旧拼接快照（M3b-3 后仅剩 terminalRecovery 回落在用；恢复一律走 getRecoverySnapshot。不删：旧前端兼容面）。 */
+  getReplaySnapshot(sessionId: string): Promise<TerminalReplaySnapshot | null> {
     return invokeOrApi<TerminalReplaySnapshot | null>(
       "get_terminal_replay_snapshot",
       { sessionId },
       async () => {
         try {
-          return await apiGet<TerminalReplaySnapshot | null>(
-            `/api/sessions/${encodeURIComponent(sessionId)}/snapshot`,
-          );
+          return await apiGet<TerminalReplaySnapshot | null>(`/api/sessions/${encodeURIComponent(sessionId)}/snapshot`);
         } catch {
           return null;
         }
@@ -593,10 +592,10 @@ export const terminalService = {
     debugTerminalService("callback.detach.output", {
       sessionId,
       subscriberCount: outputCallbacks.get(sessionId)?.size ?? 0,
-      pendingChunks: pendingBuffers.get(sessionId)?.length ?? 0,
+      pendingChunks: pendingChunkCount(sessionId),
     });
     outputCallbacks.delete(sessionId);
-    pendingBuffers.delete(sessionId);
+    clearPendingOutput(sessionId);
     closeWebSocket(sessionId);
   },
 
@@ -616,13 +615,14 @@ export const terminalService = {
       reason: reason ?? "user-close",
       outputSubscribers: outputCallbacks.get(sessionId)?.size ?? 0,
       exitSubscribers: exitCallbacks.get(sessionId)?.size ?? 0,
-      pendingChunks: pendingBuffers.get(sessionId)?.length ?? 0,
+      pendingChunks: pendingChunkCount(sessionId),
     });
     killedSessions.add(sessionId);
     outputCallbacks.delete(sessionId);
     exitCallbacks.delete(sessionId);
-    pendingBuffers.delete(sessionId);
+    clearPendingOutput(sessionId);
     clearTerminalInputQueue(sessionId);
+    disposeTerminalSessionResources(sessionId);
     // 幂等关闭：reload cleanup 常杀已退/不存在的 session，用 idempotent 命令把
     // NOT_FOUND / already-exited 视为成功，避免 [UNHANDLED REJECTION] Session not found。
     closeWebSocket(sessionId);
@@ -642,7 +642,7 @@ export const terminalService = {
    */
   async registerOutput(
     sessionId: string,
-    callback: (data: string) => void
+    callback: (data: string, endSeq?: number) => void
   ): Promise<() => void> {
     await ensureListeners();
     ensureWebSocket(sessionId);
@@ -650,21 +650,17 @@ export const terminalService = {
     debugTerminalService("callback.register.output", {
       sessionId,
       subscriberCount: (outputCallbacks.get(sessionId)?.size ?? 0) + 1,
-      pendingChunks: pendingBuffers.get(sessionId)?.length ?? 0,
+      pendingChunks: pendingChunkCount(sessionId),
     });
     addSubscriber(outputCallbacks, sessionId, callback);
-    // Flush 缓冲的早期输出（仅首个订阅者）
+    // Flush 缓冲的早期输出（仅首个订阅者）。endSeq 必须透传：不带的话这批
+    // chunk 在 seq 账本里 received 永远大于 written，anchorCandidate 恒 null，
+    // 该会话此后再也拍不出 checkpoint（terminalOutputSeqTracker.ts:109）。
     if (isFirstSubscriber) {
-      const buf = pendingBuffers.get(sessionId);
-      if (buf) {
-        debugTerminalService("callback.flush.output", {
-          sessionId,
-          chunkCount: buf.length,
-        });
-        pendingBuffers.delete(sessionId);
-        for (const data of buf) {
-          callback(data);
-        }
+      const buffered = takePendingOutput(sessionId);
+      if (buffered.length > 0) {
+        debugTerminalService("callback.flush.output", { sessionId, chunkCount: buffered.length });
+        for (const chunk of buffered) callback(chunk.data, chunk.endSeq);
       }
     }
     return () => {
@@ -678,10 +674,10 @@ export const terminalService = {
     debugTerminalService("callback.unregister.output", {
       sessionId,
       subscriberCount: outputCallbacks.get(sessionId)?.size ?? 0,
-      pendingChunks: pendingBuffers.get(sessionId)?.length ?? 0,
+      pendingChunks: pendingChunkCount(sessionId),
     });
     outputCallbacks.delete(sessionId);
-    pendingBuffers.delete(sessionId);
+    clearPendingOutput(sessionId);
   },
 
   /** 注册终端退出回调（可多订阅）。返回 unsubscribe，语义同 registerOutput。 */
@@ -703,13 +699,16 @@ export const terminalService = {
   },
 
   /**
-   * 注册 desync 回调（daemon 输出镜像流溢出跳段，中段输出永久缺失）。
-   * 订阅方收到后必须丢弃现有画面、用 replay snapshot 重放。
-   * 返回 unsubscribe，语义同 registerOutput（但不参与 WS 生命周期判定）。
+   * 注册 desync 回调（daemon 输出镜像流溢出跳段，中段输出永久缺失）。订阅方收到后必须
+   * 丢弃现有画面、用 replay snapshot 重放。返回 unsubscribe，语义同 registerOutput
+   * （但不参与 WS 生命周期判定）。
    */
   async registerDesync(sessionId: string, callback: () => void): Promise<() => void> {
     await ensureListeners();
     addSubscriber(desyncCallbacks, sessionId, callback);
+    // 补投闩锁：暂存溢出发生在无订阅者期间，当时广播必然落空（binding 里
+    // registerOutput 先于 registerDesync）。不补投的话前端会带着缺口画面继续跑。
+    if (consumeLatchedDesync(sessionId)) callback();
     return () => {
       removeSubscriber(desyncCallbacks, sessionId, callback);
     };

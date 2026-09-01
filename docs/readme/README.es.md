@@ -202,7 +202,7 @@ Para la guía completa, consulta la [guía de usuario](../guide/README.md). Para
 
 ## Desarrollo
 
-Consulta [CONTRIBUTING.md](../../CONTRIBUTING.md) para la guía de contribución.
+Consulta [CONTRIBUTING.md](https://github.com/wuxiran/cc-pane/blob/main/CONTRIBUTING.md) para la guía de contribución.
 
 ```bash
 git clone https://github.com/wuxiran/cc-pane.git
@@ -226,8 +226,10 @@ cargo test --workspace
 
 ## Licencia
 
-CC-Panes es software libre y de código abierto bajo la [licencia GPL-3.0](../../LICENSE).
+CC-Panes es software libre y de código abierto bajo la [licencia GPL-3.0](https://github.com/wuxiran/cc-pane/blob/main/LICENSE).
 
 ## Agradecimientos
 
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [Tauri](https://tauri.app/) | [xterm.js](https://xtermjs.org/) | [portable-pty](https://github.com/wez/wezterm/tree/main/pty) | [Allotment](https://github.com/johnwalley/allotment) | [shadcn/ui](https://ui.shadcn.com/)
+Comunidad y apoyo: [Linux.do](https://linux.do) | [Sponsor relay hub](https://hub.nocannobb.com)
+
+Construido con: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [Tauri](https://tauri.app/) | [xterm.js](https://xtermjs.org/) | [portable-pty](https://github.com/wez/wezterm/tree/main/pty) | [Allotment](https://github.com/johnwalley/allotment) | [shadcn/ui](https://ui.shadcn.com/)

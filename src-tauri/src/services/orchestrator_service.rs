@@ -10,7 +10,10 @@
 //! - 请求频率限制
 
 use crate::ccchan_service::{CCChanService, CCChanWindowMode};
-use crate::models::task_binding::{TaskBinding, TaskBindingRole, TaskBindingStatus};
+use crate::models::task_binding::{
+    CreateTaskBindingRequest, TaskBinding, TaskBindingRole, TaskBindingStatus,
+    UpdateTaskBindingRequest,
+};
 use crate::models::todo::{
     CreateTodoRequest, TodoPriority, TodoQuery, TodoScope, TodoStatus, UpdateTodoRequest,
 };
@@ -21,11 +24,12 @@ use crate::models::{
     WorkspaceLaunchEnvironment, WslLaunchInfo,
 };
 use crate::services::{
-    BrowserOpenTabEvent, BrowserTabManager, ExternalSkillRegistry, LaunchHistoryService,
-    LaunchProfileService, MemoryService, NotificationRequest, NotificationService, ProjectService,
-    ProviderService, ScreenshotService, SettingsService, SharedMcpService, SkillService,
-    SpecService, SshMachineService, TerminalBackendKind, TerminalBackendState, TerminalService,
-    TodoService, WorkspaceService,
+    apply_media_run_protocol, BrowserOpenTabEvent, BrowserTabManager, ExternalSkillRegistry,
+    LaunchHistoryService, LaunchProfileService, MediaProviderProfile, MediaService, MemoryService,
+    NotificationRequest, NotificationService, ProjectService, ProviderService, ScreenshotService,
+    SessionRestoreService, SettingsService, SharedMcpService, SkillService, SpecService,
+    SshMachineService, TaskQueueService, TerminalBackendKind, TerminalBackendState,
+    TerminalService, TodoService, WorkspaceService,
 };
 use crate::utils::{validate_command, validate_mcp_name, validate_path, AppPaths};
 use anyhow::Result;
@@ -33,36 +37,42 @@ use axum::{
     extract::{DefaultBodyLimit, Json, Path as AxumPath, Query, Request, State},
     http::{self, HeaderMap, Method, StatusCode},
     middleware,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
-use cc_cli_adapters::normalize_cli_command;
+use cc_cli_adapters::{normalize_cli_command, CliToolRegistry};
 use cc_memory::models::{
     MemoryCategory, MemoryQuery, MemoryScope, StoreMemoryRequest, UpdateMemoryRequest,
 };
+use cc_panes_core::events::{PipeEventKind, PipeEventPhase};
 use cc_panes_core::models::settings::CliLauncherOverride;
 use cc_panes_core::models::shared_mcp::{
     BridgeMode, SharedMcpConfig, SharedMcpServerConfig, SharedMcpServerStatus,
 };
 use cc_panes_core::models::{
-    CreateSessionRequest as CoreCreateSessionRequest, PortReservation, RunnerInstance,
-    RunnerInstanceStatus, RunnerProfile, RunnerStartResult, RunnerStartStatus,
+    CreateMediaNodeRequest, CreateMediaRunRequest,
+    CreateSessionRequest as CoreCreateSessionRequest, MediaKind, MediaOperation, MediaProviderRef,
+    MediaRun, PortReservation, RunnerInstance, RunnerInstanceStatus, RunnerProfile,
+    RunnerStartResult, RunnerStartStatus, TaskDispatchEnvelope, TaskDispatchPlan,
+    TaskDispatchRequest,
 };
 use cc_panes_core::services::mcp_config_service::McpServerConfig;
 use cc_panes_core::services::terminal_service::{
     wrap_bracketed_paste, KillReason, SessionStatus, SessionStatusInfo,
 };
+use cc_panes_core::services::TaskDispatchService;
 use cc_panes_core::services::TerminalBackend;
+use cc_panes_core::services::{PipeEventRequest, PipeEventService};
 #[cfg(target_os = "windows")]
 use cc_panes_core::utils::canonical_project_path;
 use cc_panes_core::utils::orchestrator_manifest;
-use cc_panes_core::utils::{project_identity_key, simplify_path_str};
+use cc_panes_core::utils::{mint_birth_anchors, project_identity_key, simplify_path_str};
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     handler::server::wrapper::Parameters,
     model::{Extensions, ServerCapabilities, ServerInfo},
-    tool, tool_handler, tool_router, ServerHandler,
+    tool, tool_router, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -101,15 +111,14 @@ pub struct LaunchTaskRequest {
     pub layout_id: Option<String>,
     /// 指定目标布局名称（可选；前端不存在时会自动创建）
     pub layout_name: Option<String>,
-    /// CLI 工具类型：`"claude"` | `"codex"` | `"opencode"`，默认 `"claude"`。
-    /// 其余已注册工具（gemini/kimi/glm/cursor）请通过直接终端启动。
+    /// CLI 工具类型。支持所有已注册的内置 CLI，默认 `"claude"`。
     pub cli_tool: Option<String>,
     /// 新会话落位方式：`"beside"`（默认，调用者 pane 旁边分屏）| `"tab"`（调用者 pane 标签页）。
     pub placement: Option<String>,
 }
 
 /// 启动任务响应
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchTaskResponse {
     pub task_id: String,
@@ -174,6 +183,13 @@ pub struct OrchestratorLaunchEvent {
     pub pane_id: Option<String>,
     pub layout_id: Option<String>,
     pub layout_name: Option<String>,
+    /// 出生锚点：本次派发**预先分配**的 tab / terminal-pane id，前端必须原样采用
+    /// （不要自己 `generateId`）。它们已写进 daemon 的不可变出生凭证，两侧一致
+    /// 才能让会话在 app 重启后被自动接管；前端另起 id 会让凭证锚点对不上真实窗格。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_pane_id: Option<String>,
     pub cli_tool: Option<String>,
     pub runtime_kind: String,
     pub runtime_source: String,
@@ -211,17 +227,212 @@ pub struct OrchestratorOpenFileEvent {
     pub caller_session_id: Option<String>,
 }
 
-fn parse_launch_cli_tool(cli_tool: Option<&str>) -> std::result::Result<CliTool, String> {
-    match cli_tool.unwrap_or("claude") {
-        "claude" => Ok(CliTool::Claude),
-        "codex" => Ok(CliTool::Codex),
-        "opencode" => Ok(CliTool::Opencode),
-        "grok" => Ok(CliTool::Grok),
-        "kimi" | "glm" | "gemini" | "cursor" => Err(format!(
+/// 解析 `launch_task` 的 `cliTool` 参数。
+///
+/// 准入白名单不再硬编码在这里——改查 adapter 自己声明的
+/// `supports_orchestrated_launch`（`cc-cli-adapters`）。语义与此前一致：
+/// 已验证编排链路的 CLI 放行，已注册但未验证的报「暂不支持」，未注册的报「未知」。
+/// `none` 不是可编排的 CLI，与未注册同样拒绝。
+fn parse_launch_cli_tool(
+    registry: &CliToolRegistry,
+    cli_tool: Option<&str>,
+) -> std::result::Result<CliTool, String> {
+    let raw = cli_tool.unwrap_or("claude").trim();
+    let normalized = raw.to_ascii_lowercase();
+    let parsed = CliTool::from_id(&normalized).filter(|tool| *tool != CliTool::None);
+    let Some(tool) = parsed else {
+        return Err(format!("Unknown cliTool '{}'", raw));
+    };
+    let orchestrated = registry
+        .get(tool.as_id())
+        .map(|adapter| adapter.capabilities().supports_orchestrated_launch)
+        .unwrap_or(false);
+    if orchestrated {
+        Ok(tool)
+    } else {
+        Err(format!(
             "CLI tool '{}' is not supported by launch_task yet; use direct terminal launch instead",
-            cli_tool.unwrap_or("claude")
-        )),
-        other => Err(format!("Unknown cliTool '{}'", other)),
+            raw
+        ))
+    }
+}
+
+fn reconcile_parent_session_id(
+    parent_binding_id: &str,
+    requested_session_id: Option<&str>,
+    binding_session_id: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    if let (Some(requested), Some(binding)) = (requested_session_id, binding_session_id) {
+        if requested != binding {
+            return Err(format!(
+                "parentSessionId '{}' 与父任务绑定 '{}' 的 sessionId '{}' 不一致",
+                requested, parent_binding_id, binding
+            ));
+        }
+    }
+
+    Ok(requested_session_id
+        .map(str::to_string)
+        .or_else(|| binding_session_id.map(str::to_string)))
+}
+
+fn dispatch_binding_metadata(envelope: &TaskDispatchEnvelope) -> serde_json::Value {
+    serde_json::json!({ "dispatchEnvelope": envelope })
+}
+
+fn pipe_workspace_id(workspace_name: Option<&str>, project_path: Option<&str>) -> String {
+    workspace_name
+        .filter(|value| !value.trim().is_empty())
+        .or(project_path)
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+#[derive(Debug, Clone)]
+struct PipeEventSpec {
+    correlation_id: String,
+    attempt: u32,
+    workspace_id: String,
+    kind: PipeEventKind,
+    phase: PipeEventPhase,
+    from_binding: Option<String>,
+    to_binding: Option<String>,
+    from_session: Option<String>,
+    to_session: Option<String>,
+    summary: String,
+    reason: Option<String>,
+}
+
+impl PipeEventSpec {
+    fn new(
+        correlation_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        kind: PipeEventKind,
+        phase: PipeEventPhase,
+    ) -> Self {
+        Self {
+            correlation_id: correlation_id.into(),
+            attempt: 0,
+            workspace_id: workspace_id.into(),
+            kind,
+            phase,
+            from_binding: None,
+            to_binding: None,
+            from_session: None,
+            to_session: None,
+            summary: String::new(),
+            reason: None,
+        }
+    }
+
+    fn attempt(mut self, attempt: u32) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    fn bindings(mut self, from: Option<&str>, to: Option<&str>) -> Self {
+        self.from_binding = from.map(str::to_string);
+        self.to_binding = to.map(str::to_string);
+        self
+    }
+
+    fn sessions(mut self, from: Option<&str>, to: Option<&str>) -> Self {
+        self.from_session = from.map(str::to_string);
+        self.to_session = to.map(str::to_string);
+        self
+    }
+
+    fn summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+
+    fn reason(mut self, reason: Option<&str>) -> Self {
+        self.reason = reason.map(str::to_string);
+        self
+    }
+
+    fn into_request(self) -> PipeEventRequest {
+        PipeEventRequest {
+            correlation_id: self.correlation_id,
+            attempt: self.attempt,
+            workspace_id: self.workspace_id,
+            kind: self.kind,
+            phase: self.phase,
+            from_binding: self.from_binding,
+            to_binding: self.to_binding,
+            from_session: self.from_session,
+            to_session: self.to_session,
+            summary: self.summary,
+            reason: self.reason,
+        }
+    }
+}
+
+fn emit_pipe_event(service: &PipeEventService, spec: PipeEventSpec) {
+    service.emit(spec.into_request());
+}
+
+fn dispatch_task_environment(
+    binding_id: Option<&str>,
+    dispatch_task_id: Option<&str>,
+) -> Option<HashMap<String, String>> {
+    let mut env = HashMap::new();
+    if let Some(binding_id) = binding_id.filter(|value| !value.trim().is_empty()) {
+        env.insert(
+            "CC_PANES_TASK_BINDING_ID".to_string(),
+            binding_id.to_string(),
+        );
+    }
+    if let Some(dispatch_task_id) = dispatch_task_id.filter(|value| !value.trim().is_empty()) {
+        env.insert(
+            "CC_PANES_DISPATCH_TASK_ID".to_string(),
+            dispatch_task_id.to_string(),
+        );
+    }
+    (!env.is_empty()).then_some(env)
+}
+
+fn dispatch_envelope_from_binding(
+    binding: &TaskBinding,
+) -> std::result::Result<TaskDispatchEnvelope, String> {
+    let value = binding
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("dispatchEnvelope"))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "TaskBinding '{}' is not a dispatch_task binding",
+                binding.id
+            )
+        })?;
+    serde_json::from_value(value).map_err(|error| {
+        format!(
+            "TaskBinding '{}' has an invalid dispatch envelope: {}",
+            binding.id, error
+        )
+    })
+}
+
+fn default_dispatch_binding_title(project_path: &str, cli_tool: &str) -> String {
+    let project_name = std::path::Path::new(project_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(project_path);
+    format!("{} ({})", project_name, cli_tool)
+}
+
+fn bounded_dispatch_error(error: &str) -> String {
+    const MAX_CHARS: usize = 500;
+
+    let normalized = error.trim();
+    let clipped = normalized.chars().take(MAX_CHARS).collect::<String>();
+    if normalized.chars().count() > MAX_CHARS {
+        format!("{}...", clipped)
+    } else {
+        clipped
     }
 }
 
@@ -770,6 +981,10 @@ pub struct AppState {
     pub started_at: u64,
     pub local_terminal_service: Arc<TerminalService>,
     pub terminal_backend: Arc<TerminalBackendState>,
+    pub media_service: Arc<MediaService>,
+    /// launch_task / runner 创建的会话也必须写出生凭证，否则 app 重启后被
+    /// identity-mismatch 永久拦下（实测缺凭证会话里绝大多数是 launch_task 派发的 worker）。
+    pub session_restore_service: Arc<SessionRestoreService>,
     pub provider_service: Arc<ProviderService>,
     pub launch_profile_service: Arc<LaunchProfileService>,
     pub shared_mcp_service: Arc<SharedMcpService>,
@@ -780,6 +995,7 @@ pub struct AppState {
     pub todo_service: Arc<TodoService>,
     pub memory_service: Arc<MemoryService>,
     pub task_binding_service: Arc<crate::services::TaskBindingService>,
+    pub task_queue_service: Arc<TaskQueueService>,
     pub spec_service: Arc<SpecService>,
     pub skill_service: Arc<SkillService>,
     pub external_skill_registry: Arc<ExternalSkillRegistry>,
@@ -791,6 +1007,8 @@ pub struct AppState {
     pub plan_archive_service: Arc<crate::services::PlanArchiveService>,
     /// Runner Registry：项目运行实例 + 端口/PID 跟踪
     pub runner_service: Arc<cc_panes_core::services::RunnerService>,
+    /// dsh 实例注册表：dsh leader 的回执投递要按 workspaceKey 实时解析端口
+    pub dsh_service: Arc<cc_panes_core::services::DshService>,
     pub start_locks: Arc<StartLocks>,
     /// hook 驱动的会话状态机（阶段 2.2 引入）
     pub session_state_machine: Arc<cc_panes_core::services::SessionStateMachine>,
@@ -804,12 +1022,17 @@ pub struct AppState {
     /// leader busy 时排队的 worker report（key = leader 的 PTY session_id），
     /// leader 状态跃迁回 Idle/WaitingInput 时由状态机 listener 补投
     pub pending_worker_reports: Arc<Mutex<PendingReportMap>>,
+    /// 已发射的 report 失败键，避免 leader 清理与发送失败并发时重复发事件。
+    pub failed_report_events: Arc<Mutex<HashSet<(String, u32)>>>,
     /// 目标会话 busy 时排队的通用 directive（key = 目标 PTY session_id）。
     pub pending_directives: Arc<Mutex<PendingDirectiveMap>>,
+    pub pipe_event_service: Arc<PipeEventService>,
     /// 活跃面板集：持有事件环与当前持有者，进程内生命周期。
     ai_panels: Arc<Mutex<AiPanelRegistry>>,
     /// 面板历史：跨重启持久化，按工作空间分组，只由用户显式删除。
     ai_panel_repo: Arc<cc_panes_core::repository::AiPanelRepository>,
+    /// MCP 工具调用计数（docs/89 §5）：只计数不记内容，fire-and-forget 落本机 data.db。
+    mcp_tool_call_stats_repo: Arc<cc_panes_core::repository::McpToolCallStatsRepository>,
 }
 
 async fn backend_call_for_state<T, F>(
@@ -1493,6 +1716,7 @@ pub struct OrchestratorService {
     cancel_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pending_queries: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
     pending_worker_reports: Arc<Mutex<PendingReportMap>>,
+    failed_report_events: Arc<Mutex<HashSet<(String, u32)>>>,
     pending_directives: Arc<Mutex<PendingDirectiveMap>>,
     ai_panels: Arc<Mutex<AiPanelRegistry>>,
     /// hook 驱动状态机：进程级单例，所有 session 共享
@@ -1529,6 +1753,7 @@ impl OrchestratorService {
             cancel_tx: Mutex::new(None),
             pending_queries: Arc::new(Mutex::new(HashMap::new())),
             pending_worker_reports: Arc::new(Mutex::new(HashMap::new())),
+            failed_report_events: Arc::new(Mutex::new(HashSet::new())),
             pending_directives: Arc::new(Mutex::new(HashMap::new())),
             ai_panels: Arc::new(Mutex::new(AiPanelRegistry::default())),
             session_state_machine: Arc::new(cc_panes_core::services::SessionStateMachine::new()),
@@ -1635,6 +1860,8 @@ impl OrchestratorService {
         &self,
         local_terminal_service: Arc<TerminalService>,
         terminal_backend: Arc<TerminalBackendState>,
+        media_service: Arc<MediaService>,
+        session_restore_service: Arc<SessionRestoreService>,
         provider_service: Arc<ProviderService>,
         launch_profile_service: Arc<LaunchProfileService>,
         shared_mcp_service: Arc<SharedMcpService>,
@@ -1645,6 +1872,7 @@ impl OrchestratorService {
         todo_service: Arc<TodoService>,
         memory_service: Arc<MemoryService>,
         task_binding_service: Arc<crate::services::TaskBindingService>,
+        task_queue_service: Arc<TaskQueueService>,
         spec_service: Arc<SpecService>,
         skill_service: Arc<SkillService>,
         external_skill_registry: Arc<ExternalSkillRegistry>,
@@ -1655,7 +1883,10 @@ impl OrchestratorService {
         settings_service: Arc<SettingsService>,
         plan_archive_service: Arc<crate::services::PlanArchiveService>,
         runner_service: Arc<cc_panes_core::services::RunnerService>,
+        dsh_service: Arc<cc_panes_core::services::DshService>,
         ai_panel_repo: Arc<cc_panes_core::repository::AiPanelRepository>,
+        mcp_tool_call_stats_repo: Arc<cc_panes_core::repository::McpToolCallStatsRepository>,
+        turn_notify_registry: Arc<crate::services::TurnNotifyRegistry>,
         start_locks: Arc<StartLocks>,
         app_handle: AppHandle,
         app_paths: Arc<AppPaths>,
@@ -1696,6 +1927,8 @@ impl OrchestratorService {
             started_at: self.started_at,
             local_terminal_service,
             terminal_backend,
+            media_service,
+            session_restore_service,
             provider_service,
             launch_profile_service,
             shared_mcp_service,
@@ -1706,6 +1939,7 @@ impl OrchestratorService {
             todo_service,
             memory_service,
             task_binding_service,
+            task_queue_service,
             spec_service,
             skill_service,
             external_skill_registry,
@@ -1716,17 +1950,23 @@ impl OrchestratorService {
             settings_service,
             plan_archive_service,
             runner_service,
+            dsh_service,
             start_locks,
             session_state_machine: self.session_state_machine.clone(),
-            app_handle,
+            app_handle: app_handle.clone(),
             app_paths,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             last_request_times: Arc::new(Mutex::new(Vec::new())),
             pending_queries: self.pending_queries.clone(),
             pending_worker_reports: self.pending_worker_reports.clone(),
+            failed_report_events: self.failed_report_events.clone(),
             pending_directives: self.pending_directives.clone(),
+            pipe_event_service: Arc::new(PipeEventService::new(Arc::new(
+                crate::emitter::TauriEmitter::new(app_handle.clone()),
+            ))),
             ai_panels: self.ai_panels.clone(),
             ai_panel_repo,
+            mcp_tool_call_stats_repo,
         };
 
         // ============ 阶段 2.6：把 SessionStateMachine 的状态跃迁桥接到 NotificationService ============
@@ -1746,6 +1986,7 @@ impl OrchestratorService {
             let backend_for_status = state.terminal_backend.backend();
             let runner_svc_listener = state.runner_service.clone();
             let state_machine_for_timer = state.session_state_machine.clone();
+            let turn_notify_for_listener = turn_notify_registry.clone();
             state.session_state_machine.subscribe(Arc::new(
                 move |transition: &cc_panes_core::services::StateTransition| {
                     use cc_panes_core::services::terminal_service::SessionStatus;
@@ -1754,9 +1995,28 @@ impl OrchestratorService {
                     let _ = backend_for_status
                         .apply_hook_status(&transition.pty_session_id, transition.to);
 
+                    // turn_notify 标记失效：进入忙碌态 = 下一轮开始，上一轮的
+                    // 「已富通知」标记作废（覆盖计划口径的 Idle→忙碌，也覆盖
+                    // WaitingInput→忙碌等续跑路径；clear 不存在的标记是 no-op）。
+                    if transition.to.is_busy() {
+                        turn_notify_for_listener.clear(&transition.pty_session_id);
+                    }
+
                     // 第二步：按状态决定通知 / 启动 timer
                     match &transition.to {
                         SessionStatus::Idle => {
+                            // AI 本轮已通过 trigger_notification 发过富摘要 → 桌面兜底
+                            // "✅ Completed" 跳过（去重契约见 turn_notify_registry.rs）
+                            if turn_notify_for_listener
+                                .is_marked(&transition.pty_session_id)
+                                .is_some()
+                            {
+                                tracing::debug!(
+                                    session_id = %transition.pty_session_id,
+                                    "turn_end desktop fallback skipped: rich AI notification already sent this turn"
+                                );
+                                return;
+                            }
                             // TurnEnd → Idle："✅ 完成"
                             notif_svc.notify_turn_end(
                                 &app_handle_for_listener,
@@ -1895,13 +2155,15 @@ impl OrchestratorService {
                             }
                         }
                         PendingFlushAction::Clear => {
-                            let dropped = {
-                                let mut map = state_for_flush
-                                    .pending_worker_reports
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                clear_pending_reports(&mut map, &transition.pty_session_id)
-                            };
+                            let dropped = clear_pending_reports_and_emit(
+                                &state_for_flush,
+                                &transition.pty_session_id,
+                                match transition.to {
+                                    SessionStatus::Error => "leader-error",
+                                    SessionStatus::Exited => "leader-exited",
+                                    _ => "leader-unavailable",
+                                },
+                            );
                             if dropped > 0 {
                                 warn!(
                                     session_id = %transition.pty_session_id,
@@ -2112,6 +2374,8 @@ impl OrchestratorService {
 
 // ============ 路由构建 ============
 
+const TASK_QUEUE_PERMISSION_REQUEST_PATH: &str = "/api/task-queue/permission-request";
+
 fn build_router(state: AppState) -> Router {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpService,
@@ -2161,6 +2425,10 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/ccchan/say", post(handle_ccchan_say))
         .route("/api/hook-event", post(handle_hook_event))
+        .route(
+            TASK_QUEUE_PERMISSION_REQUEST_PATH,
+            post(handle_task_queue_permission_request),
+        )
         .route("/api/memory/recall", post(handle_memory_recall))
         .route("/api/plan/tag", post(handle_plan_tag))
         .route("/api/plan/recent", get(handle_plan_recent))
@@ -2273,8 +2541,7 @@ struct McpLaunchTaskParams {
     /// 指定目标布局名称（可选；前端不存在时会自动创建）
     #[serde(rename = "layoutName")]
     layout_name: Option<String>,
-    /// CLI 工具类型：`"claude"` | `"codex"` | `"opencode"`，默认 `"claude"`。
-    /// 其余已注册工具（gemini/kimi/glm/cursor）请通过直接终端启动。
+    /// CLI 工具类型。支持所有已注册的内置 CLI，默认 `"claude"`。
     #[serde(rename = "cliTool")]
     cli_tool: Option<String>,
     /// 新会话落位方式（可选，默认 `"beside"`）。仅在未显式指定 `paneId` 时生效，指定了 `paneId` 则按 `paneId` 落位。注意：默认前端**不会**为 agent 启动跳转布局（worker 照样建在目标布局，只弹一条可跳转提示）；仅当显式传了 `layoutId`/`layoutName`、或用户开了设置里的「跟随 agent 启动跳转布局」才切换，`"silent"` 连这两种也不切。
@@ -2283,6 +2550,31 @@ struct McpLaunchTaskParams {
     /// - `"silent"`：完全不打扰——不切布局、不切主视图、不弹提示；窗格仍正常建在目标布局。
     #[serde(rename = "placement")]
     placement: Option<String>,
+    /// Internal dispatch context. This is never accepted from MCP callers;
+    /// `dispatch_task` sets it after the durable TaskBinding exists.
+    #[serde(skip)]
+    #[schemars(skip)]
+    dispatch_binding_id: Option<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    dispatch_task_id: Option<String>,
+}
+
+/// Generic, durable cross-CLI task dispatch parameters.
+///
+/// The launch fields intentionally match `launch_task`; the two parent fields
+/// describe an optional TaskBinding relationship without requiring the caller
+/// to be a particular CLI.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpDispatchTaskParams {
+    #[serde(flatten)]
+    launch: McpLaunchTaskParams,
+    /// Optional parent TaskBinding ID. The target becomes a child task of this binding.
+    #[serde(rename = "parentBindingId", alias = "parentTaskId")]
+    parent_binding_id: Option<String>,
+    /// Optional parent terminal session ID when the caller has no TaskBinding ID.
+    #[serde(rename = "parentSessionId")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2292,6 +2584,53 @@ struct McpGetTaskStatusParams {
     task_id: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpGetTaskDispatchParams {
+    /// TaskBinding ID returned by dispatch_task.
+    #[serde(rename = "bindingId")]
+    binding_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct McpCreateMediaNodeParams {
+    /// Workspace identifier used by the active Canvas.
+    workspace_id: String,
+    /// Layout identifier where the media node should be projected.
+    layout_id: String,
+    /// `image` or `video`.
+    kind: String,
+    title: String,
+    /// Optional operation; defaults to the kind's text generation operation.
+    default_operation: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    parameters: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct McpCreateMediaRunParams {
+    node_id: String,
+    operation: String,
+    request: serde_json::Value,
+    client_request_id: Option<String>,
+    input_asset_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct McpMediaRunIdParams {
+    run_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskDispatchStatusResponse {
+    binding: TaskBinding,
+    dispatch_envelope: TaskDispatchEnvelope,
+}
+
 // ---- Workspace MCP 参数 ----
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2299,6 +2638,9 @@ struct McpGetWorkspaceParams {
     /// 工作空间名称
     #[serde(rename = "workspaceName")]
     workspace_name: String,
+    /// 是否列出已归档的项目。默认 false。（工作空间本身即使已归档也照常返回）
+    #[serde(rename = "includeArchived")]
+    include_archived: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2317,6 +2659,43 @@ struct McpAddProjectToWorkspaceParams {
     /// 项目路径（必须是存在的目录）
     #[serde(rename = "projectPath")]
     project_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpListWorkspacesParams {
+    /// 是否包含已归档（逻辑删除）的工作空间。默认 false。
+    #[serde(rename = "includeArchived")]
+    include_archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpSetWorkspaceArchivedParams {
+    /// 工作空间名称
+    #[serde(rename = "workspaceName")]
+    workspace_name: String,
+    /// true = 归档，false = 恢复
+    archived: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpSetWorkspaceProjectArchivedParams {
+    /// 工作空间名称
+    #[serde(rename = "workspaceName")]
+    workspace_name: String,
+    /// 项目 ID（get_workspace 返回的 projects[].id）
+    #[serde(rename = "projectId")]
+    project_id: String,
+    /// true = 归档，false = 恢复
+    archived: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct McpUpdateWorkspacePathParams {
+    /// 工作空间名称
+    #[serde(rename = "workspaceName")]
+    workspace_name: String,
+    /// 新的根目录路径；传 null 清空
+    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2340,6 +2719,14 @@ struct McpQueryTodosParams {
     scope_ref: Option<String>,
     /// 搜索关键词
     search: Option<String>,
+    /// 按标签精确筛选（tags 数组含该标签即命中）
+    tag: Option<String>,
+    /// 按任务类型精确筛选。AI 创建的派工工作项约定为 "ai-work-item"
+    #[serde(rename = "todoType")]
+    todo_type: Option<String>,
+    /// 排除指定任务类型。如 excludeTodoType="ai-work-item" 可过滤掉 AI 工作项、只看用户任务（type 为空的任务不受影响）
+    #[serde(rename = "excludeTodoType")]
+    exclude_todo_type: Option<String>,
     /// 返回数量上限
     limit: Option<u32>,
 }
@@ -2359,6 +2746,9 @@ struct McpCreateTodoParams {
     scope_ref: Option<String>,
     /// 标签列表
     tags: Option<Vec<String>>,
+    /// 任务类型。AI 代替用户创建的派工工作项必须传 "ai-work-item"，以便 UI 与查询区分人/AI 任务
+    #[serde(rename = "todoType")]
+    todo_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2373,6 +2763,11 @@ struct McpUpdateTodoParams {
     priority: Option<String>,
     /// 新描述
     description: Option<String>,
+    /// 新标签列表（整体替换）
+    tags: Option<Vec<String>>,
+    /// 新任务类型（如 "ai-work-item"）
+    #[serde(rename = "todoType")]
+    todo_type: Option<String>,
 }
 
 // ---- Memory MCP 参数 ----
@@ -2768,6 +3163,15 @@ struct McpTriggerNotificationParams {
     #[serde(default)]
     #[schemars(schema_with = "notification_metadata_schema")]
     metadata: Option<serde_json::Value>,
+    /// 关联的终端会话 ID。requiresInput=true 时必填：用户在通知卡片里的输入会以提交形式写回该会话
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    /// 声明「需要用户输入」：通知卡片带输入框，用户输入直接回传 sessionId 指定的会话
+    #[serde(rename = "requiresInput")]
+    requires_input: Option<bool>,
+    /// 输入框占位提示文案（仅 requiresInput=true 时有意义）
+    #[serde(rename = "inputPlaceholder")]
+    input_placeholder: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2912,6 +3316,9 @@ impl From<McpTriggerNotificationParams> for NotificationRequest {
             group_key: value.group_key,
             only_when_unfocused: value.only_when_unfocused,
             metadata: value.metadata,
+            session_id: value.session_id,
+            requires_input: value.requires_input,
+            input_placeholder: value.input_placeholder,
         }
     }
 }
@@ -2938,7 +3345,7 @@ struct McpListClaudeSessionsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct McpListResumeSessionsParams {
-    /// CLI 工具类型：`"claude"` | `"codex"` | `"opencode"`，默认 `"claude"`
+    /// CLI 工具类型：`"claude"` | `"codex"` | `"opencode"` | `"cursor"`，默认 `"claude"`
     #[serde(rename = "cliTool")]
     cli_tool: Option<String>,
     /// 运行环境：`"local"` | `"wsl"`，默认 `"local"`
@@ -3126,9 +3533,14 @@ struct McpRegisterPlanLeaderParams {
     title: Option<String>,
     /// 完整 prompt
     prompt: Option<String>,
-    /// leader 的 PTY session ID
+    /// leader 的 PTY session ID。leaderKind 为 "dsh" 时可传空串——服务端会
+    /// 自动识别当前正在跑轮次的 dsh 会话作为 leader。
     #[serde(rename = "sessionId")]
     session_id: String,
+    /// leader 类型："pty"（默认，终端会话）或 "dsh"（DeepSeek Harness 网页会话，
+    /// 从 dsh 里调用时必须传 "dsh"，worker 回执会以聊天消息形式送回该会话）。
+    #[serde(rename = "leaderKind")]
+    leader_kind: Option<String>,
     /// leader 的 Claude/Codex/OpenCode resume ID
     #[serde(rename = "resumeId")]
     resume_id: Option<String>,
@@ -3182,6 +3594,9 @@ struct McpRegisterPlanWorkerParams {
     /// CLI 工具类型，默认 codex
     #[serde(rename = "cliTool")]
     cli_tool: Option<String>,
+    /// worker 类型：省略 = 实现 worker；"reviewer" = 评审员（可被 planreview 复用发现）
+    #[serde(rename = "workerKind")]
+    worker_kind: Option<String>,
     #[serde(default)]
     #[schemars(schema_with = "notification_metadata_schema")]
     metadata: Option<serde_json::Value>,
@@ -3959,6 +4374,131 @@ fn launch_profile_bindings(profile_id: &str, workspaces: &[Workspace]) -> Vec<St
     bindings
 }
 
+/// 找出某工作空间下**尚未收尾**的派工记录，用于归档时的提示。
+///
+/// 数据源刻意选 task_binding（SQLite）而非 TerminalService：PTY 迁到 daemon 后
+/// app 进程内的 `TerminalService.sessions` 恒为空（见 CLAUDE.md 的 daemon 边界那条），
+/// 拿它做判断会恒返回"无会话"——一个静默永远为真的守卫比没有守卫更糟。
+fn unfinished_bindings_in_workspace(
+    task_binding_service: &crate::services::TaskBindingService,
+    workspace_name: &str,
+) -> Vec<String> {
+    use crate::models::task_binding::{TaskBindingQuery, TaskBindingStatus};
+
+    let mut found = Vec::new();
+    // status 是精确匹配，未收尾的三态各查一次
+    for status in [
+        TaskBindingStatus::Running,
+        TaskBindingStatus::Waiting,
+        TaskBindingStatus::Pending,
+    ] {
+        let query = TaskBindingQuery {
+            status: Some(status),
+            workspace_name: Some(workspace_name.to_string()),
+            ..Default::default()
+        };
+        let Ok(result) = task_binding_service.query(query) else {
+            continue;
+        };
+        for binding in result.items {
+            found.push(format!(
+                "{} ({}, session={})",
+                binding.title,
+                binding.status.as_str(),
+                binding.session_id.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    found
+}
+
+/// 归档 / 恢复工作空间。
+///
+/// **刻意不阻塞**在途派工，只在返回值里报告：
+/// - 归档是纯可见性标记，不杀 PTY、不删磁盘内容，误归档的代价是点一下恢复；
+///   而误阻塞的代价是整理任务直接做不下去。
+/// - 会话归属只有 task_binding 一条能跨 daemon 边界的通路，而**并非每个会话都有
+///   binding**（用户从 UI 直接开的终端就没有）。不完整的阻塞守卫会给出虚假保证，
+///   不完整的提示只是少报一条——后者的失败方向安全得多。
+fn set_workspace_archived_impl(
+    workspace_service: &WorkspaceService,
+    task_binding_service: &crate::services::TaskBindingService,
+    workspace_name: &str,
+    archived: bool,
+) -> std::result::Result<serde_json::Value, String> {
+    let workspace_name = required_trimmed(workspace_name, "workspaceName")?;
+
+    workspace_service.set_workspace_archived(&workspace_name, archived)?;
+
+    let workspace = workspace_service.get_workspace(&workspace_name)?;
+    let mut payload = serde_json::json!({
+        "success": true,
+        "workspaceName": workspace.name,
+        "archivedAt": workspace.archived_at,
+    });
+
+    if archived {
+        let unfinished = unfinished_bindings_in_workspace(task_binding_service, &workspace_name);
+        if !unfinished.is_empty() {
+            payload["warning"] = serde_json::json!(format!(
+                "该工作空间仍有 {} 条未收尾的派工记录：{}。归档不会终止它们（会话照常运行），只是列表默认不再显示该工作空间；要真正停掉请用 kill_session。",
+                unfinished.len(),
+                unfinished.join("; ")
+            ));
+            payload["unfinishedBindings"] = serde_json::json!(unfinished);
+        }
+    }
+
+    Ok(payload)
+}
+
+/// 归档 / 恢复工作空间内的单个项目。
+fn set_workspace_project_archived_impl(
+    workspace_service: &WorkspaceService,
+    workspace_name: &str,
+    project_id: &str,
+    archived: bool,
+) -> std::result::Result<serde_json::Value, String> {
+    let workspace_name = required_trimmed(workspace_name, "workspaceName")?;
+    let project_id = required_trimmed(project_id, "projectId")?;
+
+    workspace_service.set_project_archived(&workspace_name, &project_id, archived)?;
+
+    let workspace = workspace_service.get_workspace(&workspace_name)?;
+    let archived_at = workspace
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.archived_at.clone());
+
+    Ok(serde_json::json!({
+        "success": true,
+        "workspaceName": workspace.name,
+        "projectId": project_id,
+        "archivedAt": archived_at,
+    }))
+}
+
+/// 修改工作空间根目录路径（薄包装，非破坏性）。
+fn update_workspace_path_impl(
+    workspace_service: &WorkspaceService,
+    workspace_name: &str,
+    path: Option<&str>,
+) -> std::result::Result<serde_json::Value, String> {
+    let workspace_name = required_trimmed(workspace_name, "workspaceName")?;
+    // 空白字符串按"清空"处理，避免把工作空间根设成一个空路径
+    let path = path.map(str::trim).filter(|value| !value.is_empty());
+
+    workspace_service.update_workspace_path(&workspace_name, path)?;
+
+    let workspace = workspace_service.get_workspace(&workspace_name)?;
+    Ok(serde_json::json!({
+        "success": true,
+        "workspaceName": workspace.name,
+        "path": workspace.path,
+    }))
+}
+
 fn delete_launch_profile_impl(
     launch_profile_service: &LaunchProfileService,
     workspace_service: &WorkspaceService,
@@ -4037,6 +4577,66 @@ impl McpToolHandler {
     fn new(state: AppState) -> Self {
         let tool_router = Self::tool_router();
         Self { state, tool_router }
+    }
+
+    fn emit_media_job_changed(&self, run: &MediaRun) {
+        let workspace_id = self
+            .state
+            .media_service
+            .get_node(&run.node_id)
+            .ok()
+            .flatten()
+            .map(|node| node.workspace_id);
+        let _ = self.state.app_handle.emit(
+            "media-job-changed",
+            serde_json::json!({
+                "type": "media-job-changed",
+                "workspaceId": workspace_id,
+                "runId": run.id.clone(),
+                "nodeId": run.node_id.clone(),
+                "status": run.status,
+                "progress": run.progress,
+                "assetIds": run.output_asset_ids.clone(),
+                "errorCode": run.error_code.clone(),
+                "errorMessage": run.error_message.clone(),
+            }),
+        );
+    }
+
+    fn media_provider_config_fingerprint(
+        &self,
+        node_id: &str,
+        request: &serde_json::Value,
+    ) -> std::result::Result<Option<String>, String> {
+        let node = self
+            .state
+            .media_service
+            .get_node(node_id)
+            .map_err(|error| error.to_string())?;
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let Some(provider_ref) = node.provider_ref.as_ref() else {
+            return Ok(None);
+        };
+        let Some(provider) = self
+            .state
+            .provider_service
+            .get_provider(&provider_ref.provider_id)
+        else {
+            // Preserve support for adapters registered outside ProviderService.
+            return Ok(None);
+        };
+        let profile = apply_media_run_protocol(
+            MediaProviderProfile::from_provider(&provider).map_err(|error| error.to_string())?,
+            &node.parameters,
+            request,
+        )
+        .map_err(|error| error.to_string())?;
+        profile
+            .execution_config_fingerprint()
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     fn ccchan_say_impl(
@@ -4442,19 +5042,379 @@ impl McpToolHandler {
             command: String::new(),
         })
     }
+
+    fn resolve_dispatch_plan(
+        &self,
+        launch: &McpLaunchTaskParams,
+        parent_binding_id: Option<String>,
+        parent_session_id: Option<String>,
+    ) -> std::result::Result<TaskDispatchPlan, String> {
+        let mut plan = TaskDispatchService::default().plan(TaskDispatchRequest {
+            cli_tool: launch.cli_tool.clone(),
+            project_path: launch.project_path.clone(),
+            workspace_name: launch.workspace_name.clone(),
+            profile_id: launch.profile_id.clone(),
+            runtime_kind: launch.runtime_kind.clone(),
+            prompt: launch.prompt.clone(),
+            resume_id: launch.resume_id.clone(),
+            parent_binding_id,
+            parent_session_id,
+        })?;
+
+        if !is_project_registered(&self.state, &launch.project_path) {
+            return Err(format!("项目路径 '{}' 未注册", launch.project_path));
+        }
+
+        let project_context = resolve_project_launch_context(
+            &launch.project_path,
+            launch.workspace_name.as_deref(),
+            launch.profile_id.as_deref(),
+            &self.state.workspace_service,
+        );
+        let launch_profile_id = project_context.launch_profile_id.clone();
+        validate_orchestrator_launch_profile(
+            &self.state.launch_profile_service,
+            launch_profile_id.as_deref(),
+            self.state
+                .settings_service
+                .get_settings()
+                .orchestrator
+                .allow_mcp_yolo_profiles,
+        )?;
+        parse_provider_selection(launch.provider_selection.as_deref())?;
+        let runtime = resolve_launch_runtime(
+            &launch.project_path,
+            project_context.workspace_name.as_deref(),
+            Some(&plan.envelope.resolved_cli_tool),
+            launch.runtime_kind.as_deref(),
+            launch.resume_id.as_deref(),
+            &self.state,
+        )?;
+        plan.envelope.workspace_name = project_context.workspace_name;
+        plan.envelope.profile_id = launch_profile_id;
+        plan.envelope.runtime_kind = Some(runtime.kind.as_str().to_string());
+
+        if let Some(parent_id) = plan.envelope.parent_binding_id.clone() {
+            let parent = self
+                .state
+                .task_binding_service
+                .get(&parent_id)
+                .map_err(|error| format!("查询父任务绑定失败: {}", error))?
+                .ok_or_else(|| format!("父任务绑定 '{}' 不存在", parent_id))?;
+            plan.envelope.parent_session_id = reconcile_parent_session_id(
+                &parent_id,
+                plan.envelope.parent_session_id.as_deref(),
+                parent.session_id.as_deref(),
+            )?;
+        }
+
+        Ok(plan)
+    }
+
+    fn create_dispatch_binding(
+        &self,
+        plan: &mut TaskDispatchPlan,
+        launch: &McpLaunchTaskParams,
+    ) -> std::result::Result<TaskBinding, String> {
+        let title = launch
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                default_dispatch_binding_title(
+                    &launch.project_path,
+                    &plan.envelope.resolved_cli_tool,
+                )
+            });
+        let binding = self
+            .state
+            .task_binding_service
+            .create(CreateTaskBindingRequest {
+                title,
+                role: Some(TaskBindingRole::Task),
+                parent_id: plan.envelope.parent_binding_id.clone(),
+                plan_path: None,
+                normalized_plan_path: None,
+                prompt: launch.prompt.clone(),
+                session_id: None,
+                resume_id: launch.resume_id.clone(),
+                pane_id: launch.pane_id.clone(),
+                tab_id: None,
+                todo_id: None,
+                project_path: launch.project_path.clone(),
+                workspace_name: plan.envelope.workspace_name.clone(),
+                cli_tool: Some(plan.envelope.resolved_cli_tool.clone()),
+                worker_kind: None,
+                metadata: None,
+            })
+            .map_err(|error| format!("创建任务绑定失败: {}", error))?;
+
+        plan.attach_binding_id(binding.id.clone());
+        self.state
+            .task_binding_service
+            .update(
+                &binding.id,
+                UpdateTaskBindingRequest {
+                    metadata: Some(dispatch_binding_metadata(&plan.envelope)),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("持久化任务派发信封失败: {}", error))
+    }
+
+    fn mark_dispatch_binding_running(
+        &self,
+        binding_id: &str,
+        session_id: &str,
+        envelope: &TaskDispatchEnvelope,
+    ) -> std::result::Result<TaskBinding, String> {
+        let existing = self
+            .state
+            .task_binding_service
+            .get(binding_id)
+            .map_err(|error| format!("查询任务派发绑定失败: {}", error))?
+            .ok_or_else(|| format!("TaskBinding '{}' 不存在", binding_id))?;
+        let status = dispatch_running_status(existing.status);
+        self.state
+            .task_binding_service
+            .update(
+                binding_id,
+                UpdateTaskBindingRequest {
+                    session_id: Some(session_id.to_string()),
+                    status,
+                    metadata: Some(dispatch_binding_metadata(envelope)),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("回填任务派发会话失败: {}", error))
+    }
+
+    /// Attach the PTY as soon as the launcher has created it.
+    ///
+    /// `dispatch_task` performs a second, metadata-complete update after
+    /// `launch_task` returns. This earlier update closes the window in which a
+    /// very short-lived worker could emit `terminal-exit` while its durable
+    /// binding still had no session id.
+    fn mark_dispatch_binding_started(
+        &self,
+        binding_id: &str,
+        session_id: &str,
+    ) -> std::result::Result<TaskBinding, String> {
+        let existing = self
+            .state
+            .task_binding_service
+            .get(binding_id)
+            .map_err(|error| format!("查询任务派发绑定失败: {}", error))?
+            .ok_or_else(|| format!("TaskBinding '{}' 不存在", binding_id))?;
+        self.state
+            .task_binding_service
+            .update(
+                binding_id,
+                UpdateTaskBindingRequest {
+                    session_id: Some(session_id.to_string()),
+                    status: dispatch_running_status(existing.status),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("提前回填任务派发会话失败: {}", error))
+    }
+
+    fn mark_dispatch_binding_failed(&self, binding_id: &str, launch_error: &str) {
+        if let Err(error) = self.state.task_binding_service.update(
+            binding_id,
+            UpdateTaskBindingRequest {
+                status: Some(TaskBindingStatus::Failed),
+                completion_summary: Some(bounded_dispatch_error(launch_error)),
+                ..Default::default()
+            },
+        ) {
+            warn!(binding_id, err = %error, "mcp::dispatch_task failed to mark TaskBinding failed");
+        }
+    }
+}
+
+fn dispatch_running_status(status: TaskBindingStatus) -> Option<TaskBindingStatus> {
+    match status {
+        // A terminal lifecycle event may have won the race with the response
+        // path. Never resurrect a durable terminal outcome.
+        TaskBindingStatus::Completed | TaskBindingStatus::Failed => None,
+        TaskBindingStatus::Pending | TaskBindingStatus::Running | TaskBindingStatus::Waiting => {
+            Some(TaskBindingStatus::Running)
+        }
+    }
 }
 
 #[tool_router]
 impl McpToolHandler {
-    /// 启动一个新的 Claude Code 实例来执行指定任务，或恢复已有会话。
+    /// 将任务派发给任意已注册 CLI，并在启动前持久化版本化的派发信封。
+    ///
+    /// `cliTool` 缺省时仍使用 Claude。目标 CLI 不支持 MCP 时也可以接收首条任务
+    /// prompt；响应中的 dispatchEnvelope.mcp 会明确标识它无法自主编排或回报结果。
+    #[tool]
+    async fn dispatch_task(
+        &self,
+        Parameters(params): Parameters<McpDispatchTaskParams>,
+        extensions: Extensions,
+    ) -> String {
+        let McpDispatchTaskParams {
+            mut launch,
+            parent_binding_id,
+            parent_session_id,
+        } = params;
+        let prompt_len = launch
+            .prompt
+            .as_ref()
+            .map(|prompt| prompt.len())
+            .unwrap_or(0);
+        info!(
+            project = %launch.project_path,
+            cli_tool = ?launch.cli_tool,
+            prompt_len,
+            is_resume = launch.resume_id.is_some(),
+            "mcp::dispatch_task"
+        );
+
+        let mut plan =
+            match self.resolve_dispatch_plan(&launch, parent_binding_id, parent_session_id) {
+                Ok(plan) => plan,
+                Err(error) => return format!("错误: {}", error),
+            };
+        // TaskDispatchService normalizes resume IDs for the durable envelope. Keep the
+        // launcher input in lockstep so the PTY receives the same canonical session ID.
+        launch.resume_id = plan.envelope.resume_id.clone();
+        let binding = match self.create_dispatch_binding(&mut plan, &launch) {
+            Ok(binding) => binding,
+            Err(error) => return format!("错误: {}", error),
+        };
+        let binding_id = binding.id;
+        let has_parent = plan.envelope.parent_binding_id.is_some();
+        let dispatch_correlation_id = plan.envelope.task_id.clone();
+        let parent_binding_id = plan.envelope.parent_binding_id.clone();
+        let parent_session_id = plan.envelope.parent_session_id.clone();
+        if has_parent {
+            emit_pipe_event(
+                &self.state.pipe_event_service,
+                PipeEventSpec::new(
+                    dispatch_correlation_id.clone(),
+                    pipe_workspace_id(
+                        plan.envelope.workspace_name.as_deref(),
+                        Some(&plan.envelope.project_path),
+                    ),
+                    PipeEventKind::Dispatch,
+                    PipeEventPhase::Queued,
+                )
+                .bindings(parent_binding_id.as_deref(), Some(&binding_id))
+                .sessions(parent_session_id.as_deref(), None)
+                .summary("task dispatch queued"),
+            );
+        }
+        launch.cli_tool = Some(plan.envelope.resolved_cli_tool.clone());
+        launch.dispatch_binding_id = Some(binding_id.clone());
+        launch.dispatch_task_id = Some(plan.envelope.task_id.clone());
+
+        if has_parent {
+            emit_pipe_event(
+                &self.state.pipe_event_service,
+                PipeEventSpec::new(
+                    dispatch_correlation_id.clone(),
+                    pipe_workspace_id(
+                        plan.envelope.workspace_name.as_deref(),
+                        Some(&plan.envelope.project_path),
+                    ),
+                    PipeEventKind::Dispatch,
+                    PipeEventPhase::Flowing,
+                )
+                .bindings(parent_binding_id.as_deref(), Some(&binding_id))
+                .sessions(parent_session_id.as_deref(), None)
+                .summary("task dispatch flowing"),
+            );
+        }
+
+        // Reuse the established launcher so session restoration, history backfill,
+        // frontend placement, and launch status remain identical to launch_task.
+        let launch_output = self.launch_task(Parameters(launch), extensions).await;
+        let launch_response = match serde_json::from_str::<LaunchTaskResponse>(&launch_output) {
+            Ok(response) => response,
+            Err(_) => {
+                self.mark_dispatch_binding_failed(&binding_id, &launch_output);
+                if has_parent {
+                    emit_pipe_event(
+                        &self.state.pipe_event_service,
+                        PipeEventSpec::new(
+                            dispatch_correlation_id,
+                            pipe_workspace_id(
+                                plan.envelope.workspace_name.as_deref(),
+                                Some(&plan.envelope.project_path),
+                            ),
+                            PipeEventKind::Dispatch,
+                            PipeEventPhase::Failed,
+                        )
+                        .bindings(parent_binding_id.as_deref(), Some(&binding_id))
+                        .sessions(parent_session_id.as_deref(), None)
+                        .summary("task dispatch failed")
+                        .reason(Some(&bounded_dispatch_error(&launch_output))),
+                    );
+                }
+                return launch_output;
+            }
+        };
+        if has_parent {
+            emit_pipe_event(
+                &self.state.pipe_event_service,
+                PipeEventSpec::new(
+                    dispatch_correlation_id,
+                    pipe_workspace_id(
+                        plan.envelope.workspace_name.as_deref(),
+                        Some(&plan.envelope.project_path),
+                    ),
+                    PipeEventKind::Dispatch,
+                    PipeEventPhase::Delivered,
+                )
+                .bindings(parent_binding_id.as_deref(), Some(&binding_id))
+                .sessions(
+                    parent_session_id.as_deref(),
+                    Some(&launch_response.session_id),
+                )
+                .summary("task dispatch delivered"),
+            );
+        }
+
+        let persistence_warning = self
+            .mark_dispatch_binding_running(&binding_id, &launch_response.session_id, &plan.envelope)
+            .err();
+        if let Some(error) = persistence_warning.as_deref() {
+            warn!(binding_id, err = %error, "mcp::dispatch_task session launched but TaskBinding finalization failed");
+        }
+
+        let mut response = serde_json::json!({
+            "taskId": launch_response.task_id,
+            "dispatchTaskId": plan.envelope.task_id,
+            "bindingId": binding_id,
+            "sessionId": launch_response.session_id,
+            "status": launch_response.status,
+            "runtimeKind": launch_response.runtime_kind,
+            "runtimeSource": launch_response.runtime_source,
+            "profileId": launch_response.launch_profile_id,
+            "notice": launch_response.notice,
+            "dispatchEnvelope": plan.envelope,
+        });
+        if let Some(error) = persistence_warning {
+            response["persistenceWarning"] = serde_json::Value::String(error);
+        }
+        response.to_string()
+    }
+
+    /// 启动一个新的 CLI 实例来执行指定任务，或恢复已有会话。
     /// 新任务：传 prompt（必需），会在 CC-Panes 中创建新标签页并注入 prompt。
-    /// 恢复会话：传 resumeId（必需），会以 `claude --resume <id>` 启动，不注入 prompt。
+    /// 恢复会话：传 resumeId（必需），会以目标 CLI 的恢复参数启动，不注入 prompt。
     /// profileId 显式指定启动配置并优先于工作空间绑定；若目标是 YOLO profile，必须先在
     /// 设置中开启 orchestrator.allowMcpYoloProfiles。
     #[tool]
     async fn launch_task(
         &self,
-        Parameters(params): Parameters<McpLaunchTaskParams>,
+        Parameters(mut params): Parameters<McpLaunchTaskParams>,
         extensions: Extensions,
     ) -> String {
         let is_resume = params.resume_id.is_some();
@@ -4472,6 +5432,23 @@ impl McpToolHandler {
         }
         if params.prompt.is_none() && params.resume_id.is_none() {
             return "错误: 必须提供 prompt 或 resumeId 其中之一".to_string();
+        }
+        if params
+            .prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.trim().is_empty())
+        {
+            return "错误: prompt 不能为空".to_string();
+        }
+        if params
+            .resume_id
+            .as_deref()
+            .is_some_and(|resume_id| resume_id.trim().is_empty())
+        {
+            return "错误: resumeId 不能为空".to_string();
+        }
+        if let Some(resume_id) = params.resume_id.as_mut() {
+            *resume_id = resume_id.trim().to_string();
         }
 
         // 白名单校验（DB 项目 + 工作空间项目）
@@ -4522,10 +5499,17 @@ impl McpToolHandler {
             .to_string();
 
         // 解析 CLI 工具类型
-        let cli_tool = match parse_launch_cli_tool(params.cli_tool.as_deref()) {
+        let cli_tool = match parse_launch_cli_tool(
+            self.state.local_terminal_service.cli_registry(),
+            params.cli_tool.as_deref(),
+        ) {
             Ok(tool) => tool,
             Err(error) => return format!("错误: {}", error),
         };
+        let requested_cli_tool = params
+            .cli_tool
+            .as_ref()
+            .map(|_| cli_tool.as_id().to_string());
 
         let prompt_delivery = prepare_launch_prompt(
             &params.project_path,
@@ -4536,7 +5520,7 @@ impl McpToolHandler {
         let runtime = match resolve_launch_runtime(
             &params.project_path,
             ws_name.as_deref(),
-            params.cli_tool.as_deref(),
+            Some(cli_tool.as_id()),
             params.runtime_kind.as_deref(),
             params.resume_id.as_deref(),
             &self.state,
@@ -4554,6 +5538,10 @@ impl McpToolHandler {
         // 把 child_launch_id 传进去，TerminalService 会写入 CC_PANES_LAUNCH_ID
         // 环境变量并把它附在 ccpanes MCP URL 的 `?launchId=` 上，让子 Claude
         // 之后再调 launch_task 时能被识别为本会话的 caller。
+        //
+        // 出生锚点同理必须在此预分配：PTY 建在前端决定落点之前，缺锚点的会话
+        // 重启后无法被自动接管，且凭证不可改写、永远补不回来。
+        let birth_anchors = mint_birth_anchors();
         let mut create_request = CoreCreateSessionRequest {
             launch_id: Some(child_launch_id.clone()),
             project_path: params.project_path.clone(),
@@ -4566,9 +5554,10 @@ impl McpToolHandler {
             launch_profile_id: None,
             workspace_path: None,
             workspace_snapshot_id: None,
+            // layout 由前端解析，后端此刻不可知；见 handle_launch_task 同处注释。
             origin_layout_id: None,
-            origin_tab_id: None,
-            origin_terminal_pane_id: None,
+            origin_tab_id: Some(birth_anchors.tab_id.clone()),
+            origin_terminal_pane_id: Some(birth_anchors.terminal_pane_id.clone()),
             expected_saved_session_id: None,
             launch_claude: cli_tool != CliTool::None,
             cli_tool,
@@ -4578,13 +5567,17 @@ impl McpToolHandler {
             initial_prompt: prompt_delivery.initial_prompt,
             yolo_mode: None,
             adapter_options: None,
-            extra_env: None,
+            extra_env: dispatch_task_environment(
+                params.dispatch_binding_id.as_deref(),
+                params.dispatch_task_id.as_deref(),
+            ),
             ssh: runtime.ssh.clone(),
             wsl: runtime.wsl.clone(),
         };
         apply_project_launch_context_to_request(&mut create_request, &project_context);
-        let session_id = match create_launch_session(
+        let (session_id, resolved_model_id) = match create_launch_session(
             self.state.terminal_backend.clone(),
+            Some(self.state.session_restore_service.clone()),
             Some(self.state.app_handle.clone()),
             create_request,
             prompt_delivery.deferred_prompt,
@@ -4603,6 +5596,20 @@ impl McpToolHandler {
                 return format!("错误: 创建会话失败: {}{}", runtime_notice, e);
             }
         };
+
+        // Persist the session association before the remaining launch-history
+        // and frontend work. The final dispatch_task update below still writes
+        // the complete envelope and is intentionally retained as a retry path.
+        if let Some(binding_id) = params.dispatch_binding_id.as_deref() {
+            if let Err(error) = self.mark_dispatch_binding_started(binding_id, &session_id) {
+                warn!(
+                    binding_id,
+                    session_id,
+                    err = %error,
+                    "mcp::launch_task could not persist early dispatch binding"
+                );
+            }
+        }
 
         if let Err(error) = self
             .state
@@ -4654,6 +5661,7 @@ impl McpToolHandler {
             ws_path.as_deref(),
             Some(&params.project_path),
             params.provider_id.as_deref(),
+            resolved_model_id.as_deref(),
             provider_selection_str,
             launch_profile_id.as_deref(),
             None,
@@ -4744,7 +5752,7 @@ impl McpToolHandler {
             project_id,
             workspace_name: ws_name,
             provider_id: params.provider_id.clone(),
-            model_id: params.model_id.clone(),
+            model_id: resolved_model_id.clone(),
             provider_selection: params.provider_selection.clone(),
             launch_profile_id: launch_profile_id.clone(),
             workspace_path: ws_path,
@@ -4753,7 +5761,9 @@ impl McpToolHandler {
             pane_id: params.pane_id.clone(),
             layout_id: params.layout_id.clone(),
             layout_name: params.layout_name.clone(),
-            cli_tool: params.cli_tool.clone(),
+            tab_id: Some(birth_anchors.tab_id),
+            terminal_pane_id: Some(birth_anchors.terminal_pane_id),
+            cli_tool: requested_cli_tool,
             runtime_kind: runtime.kind.as_str().to_string(),
             runtime_source: runtime.source.to_string(),
             notice: runtime.notice.clone(),
@@ -5316,22 +6326,34 @@ impl McpToolHandler {
 
     // ============ Workspace Tools ============
 
-    /// 列出所有工作空间及其基本信息
+    /// 列出所有工作空间及其基本信息。默认不返回已归档的工作空间，
+    /// 传 includeArchived=true 才带上（返回项含 archivedAt）
     #[tool]
-    async fn list_workspaces(&self) -> String {
-        debug!("mcp::list_workspaces");
+    async fn list_workspaces(
+        &self,
+        Parameters(params): Parameters<McpListWorkspacesParams>,
+    ) -> String {
+        let include_archived = params.include_archived.unwrap_or(false);
+        debug!(include_archived, "mcp::list_workspaces");
         match self.state.workspace_service.list_workspaces() {
             Ok(workspaces) => {
                 let items: Vec<serde_json::Value> = workspaces
                     .iter()
+                    .filter(|ws| include_archived || ws.archived_at.is_none())
                     .map(|ws| {
                         serde_json::json!({
                             "name": ws.name,
                             "alias": ws.alias,
-                            "projectCount": ws.projects.len(),
+                            // 项目数只算活跃项，否则归档过的项目会让数字对不上列表
+                            "projectCount": ws
+                                .projects
+                                .iter()
+                                .filter(|p| p.archived_at.is_none())
+                                .count(),
                             "providerId": ws.provider_id,
                             "path": ws.path,
                             "pinned": ws.pinned,
+                            "archivedAt": ws.archived_at,
                         })
                     })
                     .collect();
@@ -5351,9 +6373,13 @@ impl McpToolHandler {
             .get_workspace(&params.workspace_name)
         {
             Ok(ws) => {
+                // 工作空间按名字取，即使已归档也照常返回（否则没法查看/恢复它）；
+                // 归档的**项目**则默认隐去，与 list_workspaces 的口径一致。
+                let include_archived = params.include_archived.unwrap_or(false);
                 let projects: Vec<serde_json::Value> = ws
                     .projects
                     .iter()
+                    .filter(|p| include_archived || p.archived_at.is_none())
                     .map(|p| {
                         serde_json::json!({
                             "id": p.id,
@@ -5361,6 +6387,7 @@ impl McpToolHandler {
                             "alias": p.alias,
                             "wslRemotePath": p.wsl_remote_path,
                             "ssh": p.ssh,
+                            "archivedAt": p.archived_at,
                         })
                     })
                     .collect();
@@ -5375,6 +6402,7 @@ impl McpToolHandler {
                     "wsl": ws.wsl,
                     "sshLaunch": ws.ssh_launch,
                     "pinned": ws.pinned,
+                    "archivedAt": ws.archived_at,
                 })
                 .to_string()
             }
@@ -5419,6 +6447,80 @@ impl McpToolHandler {
         }
     }
 
+    /// 归档（逻辑删除）或恢复工作空间。归档后 list_workspaces 默认不再返回它，
+    /// 侧边栏也默认隐藏，但**不删除任何数据**：workspace.json、项目目录、正在跑的
+    /// 会话全都原样保留，随时可 archived=false 恢复。
+    ///
+    /// 想彻底删除请在 CC-Panes UI 里操作——硬删除不可撤回，故不开放给 MCP。
+    /// 默认工作空间不可归档。
+    #[tool]
+    async fn set_workspace_archived(
+        &self,
+        Parameters(params): Parameters<McpSetWorkspaceArchivedParams>,
+    ) -> String {
+        info!(
+            ws = %params.workspace_name,
+            archived = params.archived,
+            "mcp::set_workspace_archived"
+        );
+        match set_workspace_archived_impl(
+            &self.state.workspace_service,
+            &self.state.task_binding_service,
+            &params.workspace_name,
+            params.archived,
+        ) {
+            Ok(value) => value.to_string(),
+            Err(e) => format!("错误: {}", e),
+        }
+    }
+
+    /// 归档（逻辑删除）或恢复工作空间内的单个项目。语义同 set_workspace_archived：
+    /// 只改列表可见性，不动磁盘上的项目目录，可恢复。projectId 取自 get_workspace 的
+    /// projects[].id。
+    #[tool]
+    async fn set_workspace_project_archived(
+        &self,
+        Parameters(params): Parameters<McpSetWorkspaceProjectArchivedParams>,
+    ) -> String {
+        info!(
+            ws = %params.workspace_name,
+            project = %params.project_id,
+            archived = params.archived,
+            "mcp::set_workspace_project_archived"
+        );
+        match set_workspace_project_archived_impl(
+            &self.state.workspace_service,
+            &params.workspace_name,
+            &params.project_id,
+            params.archived,
+        ) {
+            Ok(value) => value.to_string(),
+            Err(e) => format!("错误: {}", e),
+        }
+    }
+
+    /// 修改工作空间的根目录路径。传 path=null 或空串则清空。
+    /// 只改注册信息，不搬运任何文件——要真正搬目录请用 CC-Panes UI 的「迁移工作空间」。
+    #[tool]
+    async fn update_workspace_path(
+        &self,
+        Parameters(params): Parameters<McpUpdateWorkspacePathParams>,
+    ) -> String {
+        info!(
+            ws = %params.workspace_name,
+            path = ?params.path,
+            "mcp::update_workspace_path"
+        );
+        match update_workspace_path_impl(
+            &self.state.workspace_service,
+            &params.workspace_name,
+            params.path.as_deref(),
+        ) {
+            Ok(value) => value.to_string(),
+            Err(e) => format!("错误: {}", e),
+        }
+    }
+
     /// 扫描目录发现 Git 仓库和 worktree，用于批量导入项目
     #[tool]
     async fn scan_directory(
@@ -5434,7 +6536,7 @@ impl McpToolHandler {
 
     // ============ Todo Tools ============
 
-    /// 查询待办任务列表，支持按状态、优先级、范围等条件筛选
+    /// 查询待办任务列表，支持按状态、优先级、范围、标签、任务类型（todoType/excludeTodoType）等条件筛选
     #[tool]
     async fn query_todos(&self, Parameters(params): Parameters<McpQueryTodosParams>) -> String {
         debug!("mcp::query_todos");
@@ -5444,6 +6546,9 @@ impl McpToolHandler {
             scope: params.scope.and_then(|s| s.parse::<TodoScope>().ok()),
             scope_ref: params.scope_ref,
             search: params.search,
+            tag: params.tag,
+            todo_type: params.todo_type,
+            exclude_todo_type: params.exclude_todo_type,
             limit: params.limit,
             ..Default::default()
         };
@@ -5454,7 +6559,7 @@ impl McpToolHandler {
         }
     }
 
-    /// 创建新的待办任务
+    /// 创建新的待办任务。AI 代替用户创建的派工工作项必须带 todoType="ai-work-item"
     #[tool]
     async fn create_todo(&self, Parameters(params): Parameters<McpCreateTodoParams>) -> String {
         info!(title = %params.title, "mcp::create_todo");
@@ -5465,6 +6570,7 @@ impl McpToolHandler {
             scope: params.scope.and_then(|s| s.parse::<TodoScope>().ok()),
             scope_ref: params.scope_ref,
             tags: params.tags,
+            todo_type: params.todo_type,
             ..Default::default()
         };
         match self.state.todo_service.create_todo(req) {
@@ -5475,7 +6581,7 @@ impl McpToolHandler {
         }
     }
 
-    /// 更新待办任务的标题、状态、优先级或描述
+    /// 更新待办任务的标题、状态、优先级、描述、标签或任务类型
     #[tool]
     async fn update_todo(&self, Parameters(params): Parameters<McpUpdateTodoParams>) -> String {
         info!(id = %params.id, "mcp::update_todo");
@@ -5484,6 +6590,8 @@ impl McpToolHandler {
             status: params.status.and_then(|s| s.parse::<TodoStatus>().ok()),
             priority: params.priority.and_then(|s| s.parse::<TodoPriority>().ok()),
             description: params.description,
+            tags: params.tags,
+            todo_type: params.todo_type,
             ..Default::default()
         };
         match self.state.todo_service.update_todo(&params.id, req) {
@@ -6030,7 +7138,7 @@ impl McpToolHandler {
         }
     }
 
-    /// 阻塞到指定会话进入 waitFor 中任一状态或超时。事件驱动且无忙轮询；WaitingInput/Error 会立即以 blockedReason 返回。超时后重新调用即可续等。
+    /// 阻塞到指定会话进入 waitFor 中任一状态或超时。合法状态值（小写驼峰）：initializing/idle/thinking/toolRunning/compacting/waitingInput/error/exited。事件驱动且无忙轮询；waitingInput/error 会立即以 blockedReason 返回。超时后重新调用即可续等。
     #[tool]
     async fn wait_for_session(
         &self,
@@ -6129,7 +7237,9 @@ impl McpToolHandler {
         }
     }
 
-    /// 显式触发桌面通知。适用于 MCP、hooks 或脚本按需发送通知。
+    /// 显式触发桌面通知，同时在应用右下角弹出通知卡片。适用于告知任务完成、请求用户关注等场景。
+    /// 传 requiresInput=true 时卡片会带输入框，用户输入会以提交形式直接写回 sessionId 指定的终端会话
+    /// ——此时 sessionId 必填（即目标 PTY 会话 ID；自己的可从环境变量 CC_PANES_PTY_SESSION_ID 获取）。
     #[tool]
     async fn trigger_notification(
         &self,
@@ -6242,7 +7352,7 @@ impl McpToolHandler {
         }
     }
 
-    /// 查询指定 CLI 的历史会话列表（Claude/Codex/OpenCode）。
+    /// 查询指定 CLI 的历史会话列表（Claude/Codex/OpenCode/Cursor）。
     /// 返回 sessionId（可用作 launch_task 的 resumeId）、description、modifiedAt、projectPath、cliTool。
     #[tool]
     async fn list_resume_sessions(
@@ -6348,6 +7458,42 @@ impl McpToolHandler {
                         .collect()
                 })
             }
+            "cursor" => {
+                let sessions = if runtime_kind == "wsl" {
+                    if let Some(ref project_path) = params.project_path {
+                        crate::services::cursor_session_service::list_wsl_sessions(
+                            project_path,
+                            limit,
+                            params.wsl_distro.as_deref(),
+                        )
+                    } else {
+                        crate::services::cursor_session_service::list_all_wsl_sessions(
+                            limit,
+                            params.wsl_distro.as_deref(),
+                        )
+                    }
+                } else if let Some(ref project_path) = params.project_path {
+                    crate::services::cursor_session_service::list_sessions(project_path, limit)
+                } else {
+                    crate::services::cursor_session_service::list_all_sessions(limit)
+                };
+                sessions.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|session| {
+                            serde_json::json!({
+                                "sessionId": session.id,
+                                "projectPath": session.project_path,
+                                "modifiedAt": session.modified_at,
+                                "description": session.description,
+                                "cliTool": "cursor",
+                                "runtimeKind": runtime_kind,
+                                "wslDistro": params.wsl_distro,
+                            })
+                        })
+                        .collect()
+                })
+            }
             other => Err(format!("错误: 不支持的 cliTool: {}", other)),
         };
 
@@ -6418,6 +7564,7 @@ impl McpToolHandler {
             project_path: params.project_path,
             workspace_name: params.workspace_name,
             cli_tool: params.cli_tool,
+            worker_kind: None,
             metadata: params.metadata,
         };
 
@@ -6458,6 +7605,7 @@ impl McpToolHandler {
             completion_summary: params.completion_summary,
             exit_code: params.exit_code,
             sort_order: None,
+            worker_kind: None,
             metadata: params.metadata,
         };
 
@@ -6509,6 +7657,38 @@ impl McpToolHandler {
                 .unwrap_or_else(|e| format!("错误: 序列化失败: {}", e)),
             Err(e) => format!("错误: 查询 TaskBinding 失败: {}", e),
         }
+    }
+
+    /// Read a dispatch_task binding with its parsed, versioned dispatch envelope.
+    ///
+    /// Use the bindingId returned by dispatch_task instead of manually parsing
+    /// TaskBinding.metadata.dispatchEnvelope.
+    #[tool]
+    async fn get_task_dispatch(
+        &self,
+        Parameters(params): Parameters<McpGetTaskDispatchParams>,
+    ) -> String {
+        debug!(binding_id = %params.binding_id, "mcp::get_task_dispatch");
+        let binding = match self.state.task_binding_service.get(&params.binding_id) {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return format!("错误: TaskBinding '{}' 不存在", params.binding_id),
+            Err(error) => return format!("错误: 查询 TaskBinding 失败: {}", error),
+        };
+        let dispatch_envelope = match dispatch_envelope_from_binding(&binding) {
+            Ok(envelope) => envelope,
+            Err(error) => return format!("错误: {}", error),
+        };
+        if dispatch_envelope.binding_id.as_deref() != Some(binding.id.as_str()) {
+            return format!(
+                "错误: TaskBinding '{}' 的派发信封 bindingId 不匹配",
+                params.binding_id
+            );
+        }
+        serde_json::to_string(&TaskDispatchStatusResponse {
+            binding,
+            dispatch_envelope,
+        })
+        .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error))
     }
 
     /// Manually report a worker's terminal status to its leader via PTY. Bypasses automatic dedup. Use when the auto-notify did not fire (e.g. worker.status was already completed before this call).
@@ -6620,8 +7800,13 @@ impl McpToolHandler {
                 leader_binding_id: leader.id.clone(),
                 worker_binding_id: target.worker_binding_id.clone(),
                 worker_session_id: session_id.clone(),
+                workspace_id: pipe_workspace_id(
+                    leader.workspace_name.as_deref(),
+                    Some(&target.project_path),
+                ),
                 message,
                 submit,
+                attempt: 0,
                 queued_at: std::time::Instant::now(),
             };
             match dispatch_directive(runtime.clone(), directive, DirectiveDeliverySource::Initial)
@@ -6684,12 +7869,25 @@ impl McpToolHandler {
         use crate::models::task_binding::RegisterPlanLeaderRequest;
         info!(plan_path = %params.plan_path, "mcp::register_plan_leader");
 
+        // dsh leader：MCP 调用不携带 dsh 会话身份（mcp-client 是实例级的），
+        // 但 agent 只有在跑轮次时才可能调工具——此刻 `running: true` 的会话
+        // 就是调用者。识别出来后以 `dsh:<workspaceKey>:<sessionId>` 存进
+        // leader 的 session_id（前缀避免与 PTY id 域冲突），投递侧按前缀分流。
+        let session_id = if params.leader_kind.as_deref() == Some("dsh") {
+            match resolve_dsh_leader_session(&self.state.dsh_service).await {
+                Ok(id) => id,
+                Err(e) => return format!("错误: 识别 dsh leader 会话失败: {}", e),
+            }
+        } else {
+            params.session_id
+        };
+
         let req = RegisterPlanLeaderRequest {
             plan_path: params.plan_path,
             project_path: params.project_path,
             title: params.title,
             prompt: params.prompt,
-            session_id: Some(params.session_id),
+            session_id: Some(session_id),
             resume_id: params.resume_id,
             pane_id: params.pane_id,
             tab_id: params.tab_id,
@@ -6726,6 +7924,7 @@ impl McpToolHandler {
             tab_id: params.tab_id,
             workspace_name: params.workspace_name,
             cli_tool: params.cli_tool,
+            worker_kind: params.worker_kind,
             metadata: params.metadata,
         };
 
@@ -6757,6 +7956,7 @@ impl McpToolHandler {
             tab_id: params.tab_id,
             workspace_name: params.workspace_name,
             cli_tool: params.cli_tool,
+            worker_kind: params.worker_kind,
             metadata: params.metadata,
         };
 
@@ -7363,6 +8563,129 @@ impl McpToolHandler {
             Err(error) => format!("错误: {}", error),
         }
     }
+
+    /// 在当前 Canvas 布局创建一个持久化媒体节点。
+    #[tool]
+    async fn create_media_node(
+        &self,
+        Parameters(params): Parameters<McpCreateMediaNodeParams>,
+    ) -> String {
+        let kind = match params.kind.parse::<MediaKind>() {
+            Ok(kind) => kind,
+            Err(error) => return format!("错误: {}", error),
+        };
+        let operation = match params
+            .default_operation
+            .as_deref()
+            .map(str::parse::<MediaOperation>)
+            .transpose()
+        {
+            Ok(operation) => operation,
+            Err(error) => return format!("错误: {}", error),
+        };
+        let provider_ref = match (params.provider_id, params.model_id) {
+            (Some(provider_id), Some(model_id)) => Some(MediaProviderRef {
+                provider_id,
+                model_id,
+            }),
+            (None, None) => None,
+            _ => return "错误: providerId 和 modelId 必须同时提供".to_string(),
+        };
+        let request = CreateMediaNodeRequest {
+            workspace_id: params.workspace_id,
+            layout_id: params.layout_id,
+            kind,
+            title: params.title,
+            default_operation: operation,
+            provider_ref,
+            parameters: params.parameters,
+        };
+        match self.state.media_service.create_node(request) {
+            Ok(node) => serde_json::to_string_pretty(&node)
+                .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error)),
+            Err(error) => format!("错误: {}", error),
+        }
+    }
+
+    /// 为媒体节点创建一次幂等生成运行。实际 Provider 工作由后台 worker 执行。
+    #[tool]
+    async fn create_media_run(
+        &self,
+        Parameters(params): Parameters<McpCreateMediaRunParams>,
+    ) -> String {
+        let operation = match params.operation.parse::<MediaOperation>() {
+            Ok(operation) => operation,
+            Err(error) => return format!("错误: {}", error),
+        };
+        let request = CreateMediaRunRequest {
+            node_id: params.node_id,
+            operation,
+            request: params.request,
+            client_request_id: params.client_request_id,
+            input_asset_ids: params.input_asset_ids.unwrap_or_default(),
+            priority: None,
+            cache_policy: None,
+        };
+        let provider_config_fingerprint =
+            match self.media_provider_config_fingerprint(&request.node_id, &request.request) {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => return format!("错误: {}", error),
+            };
+        match self
+            .state
+            .media_service
+            .create_run_with_provider_config_fingerprint(
+                request,
+                provider_config_fingerprint.as_deref(),
+            ) {
+            Ok(run) => {
+                self.emit_media_job_changed(&run);
+                serde_json::to_string_pretty(&run)
+                    .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error))
+            }
+            Err(error) => format!("错误: {}", error),
+        }
+    }
+
+    /// 查询媒体运行的当前状态和输出资产。
+    #[tool]
+    async fn get_media_run(&self, Parameters(params): Parameters<McpMediaRunIdParams>) -> String {
+        match self.state.media_service.get_run(&params.run_id) {
+            Ok(Some(run)) => serde_json::to_string_pretty(&run)
+                .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error)),
+            Ok(None) => "错误: 媒体运行不存在".to_string(),
+            Err(error) => format!("错误: {}", error),
+        }
+    }
+
+    /// 请求取消媒体运行；Provider 支持取消时 worker 会同步转发取消请求。
+    #[tool]
+    async fn cancel_media_run(
+        &self,
+        Parameters(params): Parameters<McpMediaRunIdParams>,
+    ) -> String {
+        match self.state.media_service.cancel_run(&params.run_id) {
+            Ok(run) => {
+                self.emit_media_job_changed(&run);
+                serde_json::to_string_pretty(&run)
+                    .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error))
+            }
+            Err(error) => format!("错误: {}", error),
+        }
+    }
+
+    /// 对失败或取消的媒体运行创建下一次尝试。
+    #[tool]
+    async fn retry_media_run(&self, Parameters(params): Parameters<McpMediaRunIdParams>) -> String {
+        match self.state.media_service.retry_run(&params.run_id) {
+            Ok(run) => {
+                self.emit_media_job_changed(&run);
+                serde_json::to_string_pretty(&run)
+                    .unwrap_or_else(|error| format!("错误: 序列化失败: {}", error))
+            }
+            Err(error) => format!("错误: {}", error),
+        }
+    }
 }
 
 trait RunnerTerminal {
@@ -7382,6 +8705,7 @@ trait RunnerTerminal {
 
 struct AppRunnerTerminal {
     backend: Arc<TerminalBackendState>,
+    session_restore_service: Arc<SessionRestoreService>,
     app_handle: tauri::AppHandle,
 }
 
@@ -7391,40 +8715,48 @@ impl RunnerTerminal for AppRunnerTerminal {
         profile: &RunnerProfile,
         runtime: &ResolvedLaunchRuntime,
     ) -> std::result::Result<String, String> {
-        self.backend
-            .create_session_with_recovery(
-                &self.app_handle,
-                CoreCreateSessionRequest {
-                    launch_id: None,
-                    project_path: profile.cwd.clone(),
-                    cols: 120,
-                    rows: 30,
-                    workspace_name: profile.workspace_name.clone(),
-                    provider_id: None,
-                    model_id: None,
-                    provider_selection: LaunchProviderSelection::None,
-                    launch_profile_id: None,
-                    workspace_path: None,
-                    workspace_snapshot_id: None,
-                    origin_layout_id: None,
-                    origin_tab_id: None,
-                    origin_terminal_pane_id: None,
-                    expected_saved_session_id: None,
-                    launch_claude: false,
-                    cli_tool: CliTool::None,
-                    resume_id: None,
-                    skip_mcp: true,
-                    append_system_prompt: None,
-                    initial_prompt: None,
-                    yolo_mode: None,
-                    adapter_options: None,
-                    extra_env: Some(profile.env.clone()),
-                    ssh: runtime.ssh.clone(),
-                    wsl: runtime.wsl.clone(),
-                },
-            )
-            .map(|created| created.session_id)
-            .map_err(|e| e.to_string())
+        let request = CoreCreateSessionRequest {
+            launch_id: None,
+            project_path: profile.cwd.clone(),
+            cols: 120,
+            rows: 30,
+            workspace_name: profile.workspace_name.clone(),
+            provider_id: None,
+            model_id: None,
+            provider_selection: LaunchProviderSelection::None,
+            launch_profile_id: None,
+            workspace_path: None,
+            workspace_snapshot_id: None,
+            origin_layout_id: None,
+            origin_tab_id: None,
+            origin_terminal_pane_id: None,
+            expected_saved_session_id: None,
+            launch_claude: false,
+            cli_tool: CliTool::None,
+            resume_id: None,
+            skip_mcp: true,
+            append_system_prompt: None,
+            initial_prompt: None,
+            yolo_mode: None,
+            adapter_options: None,
+            extra_env: Some(profile.env.clone()),
+            ssh: runtime.ssh.clone(),
+            wsl: runtime.wsl.clone(),
+        };
+        let created = self
+            .backend
+            .create_session_with_recovery(&self.app_handle, request.clone())
+            .map_err(|e| e.to_string())?;
+        // runner 就是一条普通 PTY 会话，同样需要出生凭证，否则重启后接管不了。
+        cc_panes_core::services::persist_created_session_or_cleanup(
+            created.backend.as_ref(),
+            self.session_restore_service.as_ref(),
+            &request,
+            &created.session_id,
+            created.reused_existing,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(created.session_id)
     }
 
     fn submit_text_to_session<'a>(
@@ -7474,6 +8806,7 @@ async fn start_runner_coordinator(
 
     let terminal = AppRunnerTerminal {
         backend: app_state.terminal_backend.clone(),
+        session_restore_service: app_state.session_restore_service.clone(),
         app_handle: app_state.app_handle.clone(),
     };
     start_runner_coordinator_with_terminal(
@@ -7900,18 +9233,57 @@ fn apply_pane_locations(
     }
 }
 
-#[tool_handler]
+// 不用 `#[tool_handler]`：宏会无条件生成 call_tool/list_tools/get_tool 且不可拦截，
+// 这里手写三个方法（与 rmcp-macros 1.3 生成物逐字等价），唯一差异是 call_tool
+// 委托 tool_router 前先做单点调用计数（docs/89 §5 埋点）。94 个工具的分发仍走
+// tool_router，逐工具零改动。
 impl ServerHandler for McpToolHandler {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        // 单一拦截点：只记工具名，不碰参数/内容。fire-and-forget，
+        // 计数失败仅打日志，绝不影响工具调用本身。
+        {
+            let repo = self.state.mcp_tool_call_stats_repo.clone();
+            let tool_name = request.name.to_string();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = repo.record_call(&tool_name) {
+                    warn!("[mcp-stats] record_call({}) failed: {}", tool_name, error);
+                }
+            });
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        Ok(rmcp::model::ListToolsResult {
+            tools: self.tool_router.list_all(),
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.tool_router.get(name).cloned()
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(concat!(
-                "CC-Panes Orchestrator: 多 CLI（Claude/Codex/OpenCode）多实例编排与工作空间管理。\n",
+                "CC-Panes Orchestrator: 所有已注册 CLI 的多实例编排与工作空间管理。\n",
                 "工具按需调用，完整列表见 tools/list。\n",
-                "典型流程: launch_task → wait_for_session → get_session_output。\n",
-                "Leader 下行: register_plan_leader/register_plan_worker → send_to_worker；目标 busy 时自动排队并在空闲边沿补投。\n",
-                "布局分流: list_panes 查看 layoutId/paneId，launch_task 可传 layoutId 或 layoutName；layoutName 不存在时前端会自动创建布局。\n",
-                "项目接入: scan_directory → create_workspace → add_project_to_workspace → launch_task。\n",
-                "Resume: list_launch_history(projectPath) → 取 resumeSessionId/cliTool/runtimeKind → launch_task(resumeId, cliTool, runtimeKind)。",
+                "典型流程: dispatch_task（跨 CLI 且持久化）→ get_task_dispatch → wait_for_session / get_session_output；launch_task 仅兼容旧调用方。\n",
+                "Leader 下行: register_plan_leader → dispatch_task(parentBindingId)；旧会话复用才用 register_plan_worker。目标 busy 时自动排队并在空闲边沿补投。\n",
+                "布局分流: list_panes 查看 layoutId/paneId，dispatch_task 可传 layoutId 或 layoutName；layoutName 不存在时前端会自动创建布局。\n",
+                "项目接入: scan_directory → create_workspace → add_project_to_workspace → dispatch_task。\n",
+                "Resume: list_launch_history(projectPath) → 取 resumeSessionId/cliTool/runtimeKind → dispatch_task(resumeId, cliTool, runtimeKind)。",
             ))
     }
 }
@@ -8439,7 +9811,7 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
 async fn handle_launch_task(
     headers: HeaderMap,
     State(state): State<AppState>,
-    Json(req): Json<LaunchTaskRequest>,
+    Json(mut req): Json<LaunchTaskRequest>,
 ) -> impl IntoResponse {
     let is_resume = req.resume_id.is_some();
     let prompt_len = req.prompt.as_ref().map(|p| p.len()).unwrap_or(0);
@@ -8482,6 +9854,33 @@ async fn handle_launch_task(
             })),
         );
     }
+    if req
+        .prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.trim().is_empty())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ApiError {
+                error: "'prompt' cannot be empty".to_string()
+            })),
+        );
+    }
+    if let Some(resume_id) = req.resume_id.as_mut() {
+        *resume_id = resume_id.trim().to_string();
+    }
+    if req
+        .resume_id
+        .as_deref()
+        .is_some_and(|resume_id| resume_id.trim().is_empty())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ApiError {
+                error: "'resumeId' cannot be empty".to_string()
+            })),
+        );
+    }
 
     // 白名单校验（DB 项目 + 工作空间项目）
     if !is_project_registered(&state, &req.project_path) {
@@ -8497,7 +9896,10 @@ async fn handle_launch_task(
     let project_id = format!("orch-{}", uuid::Uuid::new_v4());
 
     // 解析 CLI 工具类型
-    let cli_tool = match parse_launch_cli_tool(req.cli_tool.as_deref()) {
+    let cli_tool = match parse_launch_cli_tool(
+        state.local_terminal_service.cli_registry(),
+        req.cli_tool.as_deref(),
+    ) {
         Ok(tool) => tool,
         Err(error) => {
             return (
@@ -8506,6 +9908,7 @@ async fn handle_launch_task(
             );
         }
     };
+    let requested_cli_tool = req.cli_tool.as_ref().map(|_| cli_tool.as_id().to_string());
     let provider_selection = match parse_provider_selection(req.provider_selection.as_deref()) {
         Ok(selection) => selection,
         Err(error) => {
@@ -8553,7 +9956,7 @@ async fn handle_launch_task(
     let runtime = match resolve_launch_runtime(
         &req.project_path,
         workspace_name.as_deref(),
-        req.cli_tool.as_deref(),
+        Some(cli_tool.as_id()),
         req.runtime_kind.as_deref(),
         req.resume_id.as_deref(),
         &state,
@@ -8567,6 +9970,10 @@ async fn handle_launch_task(
         }
     };
 
+    // 预分配出生锚点：PTY 建在前端决定落点**之前**，若不在此处指定，凭证里的
+    // 锚点就会是 NULL，该会话此后永远无法被自动接管（凭证不可改写）。这两个 id
+    // 随下方 launch 事件下发，前端原样采用，因此是可核对的真实数据。
+    let birth_anchors = mint_birth_anchors();
     let mut create_request = CoreCreateSessionRequest {
         // 必须带 launch_id：TerminalService 用它写 `CC_PANES_LAUNCH_ID` 并附在
         // resume 事件的 launchId 上。留 None 会让 bind_resume_id 拿到 launch_id=None、
@@ -8583,9 +9990,12 @@ async fn handle_launch_task(
         launch_profile_id: None,
         workspace_path: req.workspace_path.clone(),
         workspace_snapshot_id: None,
+        // layout 由前端按「显式 layoutId > layoutName > 父会话所在布局 > 工作空间
+        // 绑定 > 当前布局」解析，后端此刻无从得知；它也是唯一会合法移动的一维，
+        // 本就不属于出生事实，故留空。
         origin_layout_id: None,
-        origin_tab_id: None,
-        origin_terminal_pane_id: None,
+        origin_tab_id: Some(birth_anchors.tab_id.clone()),
+        origin_terminal_pane_id: Some(birth_anchors.terminal_pane_id.clone()),
         expected_saved_session_id: None,
         launch_claude: cli_tool != CliTool::None,
         cli_tool,
@@ -8600,8 +10010,9 @@ async fn handle_launch_task(
         wsl: runtime.wsl.clone(),
     };
     apply_project_launch_context_to_request(&mut create_request, &project_context);
-    let session_id = match create_launch_session(
+    let (session_id, resolved_model_id) = match create_launch_session(
         state.terminal_backend.clone(),
+        Some(state.session_restore_service.clone()),
         Some(state.app_handle.clone()),
         create_request,
         prompt_delivery.deferred_prompt,
@@ -8609,9 +10020,9 @@ async fn handle_launch_task(
     )
     .await
     {
-        Ok(sid) => {
+        Ok((sid, resolved_model_id)) => {
             info!(session_id = %sid, "REST::launch_task session created");
-            sid
+            (sid, resolved_model_id)
         }
         Err(e) => {
             error!(project = %req.project_path, err = %e, "REST::launch_task failed to create session");
@@ -8649,6 +10060,7 @@ async fn handle_launch_task(
             workspace_name: workspace_name.as_deref(),
             workspace_path: workspace_path.as_deref(),
             provider_id: req.provider_id.as_deref(),
+            model_id: resolved_model_id.as_deref(),
             provider_selection: req.provider_selection.as_deref(),
             launch_profile_id: launch_profile_id.as_deref(),
             resume_id: req.resume_id.as_deref(),
@@ -8677,7 +10089,7 @@ async fn handle_launch_task(
         project_id,
         workspace_name,
         provider_id: req.provider_id.clone(),
-        model_id: req.model_id.clone(),
+        model_id: resolved_model_id,
         provider_selection: req.provider_selection.clone(),
         launch_profile_id: launch_profile_id.clone(),
         workspace_path,
@@ -8686,7 +10098,9 @@ async fn handle_launch_task(
         pane_id: req.pane_id.clone(),
         layout_id: req.layout_id.clone(),
         layout_name: req.layout_name.clone(),
-        cli_tool: req.cli_tool.clone(),
+        tab_id: Some(birth_anchors.tab_id),
+        terminal_pane_id: Some(birth_anchors.terminal_pane_id),
+        cli_tool: requested_cli_tool,
         runtime_kind: runtime.kind.as_str().to_string(),
         runtime_source: runtime.source.to_string(),
         notice: runtime.notice.clone(),
@@ -8844,6 +10258,9 @@ struct TriggerNotificationRequest {
     group_key: Option<String>,
     only_when_unfocused: Option<bool>,
     metadata: Option<serde_json::Value>,
+    session_id: Option<String>,
+    requires_input: Option<bool>,
+    input_placeholder: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8877,6 +10294,9 @@ impl From<TriggerNotificationRequest> for NotificationRequest {
             group_key: value.group_key,
             only_when_unfocused: value.only_when_unfocused,
             metadata: value.metadata,
+            session_id: value.session_id,
+            requires_input: value.requires_input,
+            input_placeholder: value.input_placeholder,
         }
     }
 }
@@ -9341,6 +10761,106 @@ struct HookEventRequest {
     /// hook stdin 原文（不同事件字段不同，state machine 内部按需取）
     #[serde(default)]
     payload: serde_json::Value,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskQueuePermissionRequest {
+    pty_session_id: String,
+    payload: serde_json::Value,
+}
+
+fn task_queue_permission_http_response<F>(
+    headers: &HeaderMap,
+    expected_token: &str,
+    responder: F,
+) -> Response
+where
+    F: FnOnce()
+        -> std::result::Result<cc_panes_core::services::UnattendedPermissionDecision, String>,
+{
+    use cc_panes_core::services::UnattendedPermissionDecision;
+
+    if !verify_token(headers, expected_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!(ApiError {
+                error: "Invalid or missing Bearer token".to_string()
+            })),
+        )
+            .into_response();
+    }
+    match responder() {
+        Ok(UnattendedPermissionDecision::AllowNew)
+        | Ok(UnattendedPermissionDecision::AllowExisting) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "hookSpecificOutput": {
+                    "decision": { "behavior": "allow" }
+                }
+            })),
+        )
+            .into_response(),
+        Ok(UnattendedPermissionDecision::NoDecision) | Err(_) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
+}
+
+async fn handle_task_queue_permission_request(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<TaskQueuePermissionRequest>,
+) -> Response {
+    if !verify_token(&headers, &state.token) {
+        return task_queue_permission_http_response(&headers, &state.token, || {
+            Ok(cc_panes_core::services::UnattendedPermissionDecision::NoDecision)
+        });
+    }
+
+    let cli_tool = match state
+        .launch_history_service
+        .find_by_pty_session_id(&req.pty_session_id)
+    {
+        Ok(Some(record)) => record.cli_tool,
+        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            warn!(
+                session_id = %req.pty_session_id,
+                error = %error,
+                "permission request session lookup failed"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+
+    let service = state.task_queue_service.clone();
+    let backend = state.terminal_backend.backend();
+    let session_id = req.pty_session_id;
+    let payload = req.payload;
+    let responder_session_id = session_id.clone();
+    let decision = tokio::task::spawn_blocking(move || {
+        service
+            .authorize_unattended_permission_request(
+                &responder_session_id,
+                &cli_tool,
+                &payload,
+                backend.as_ref(),
+                unix_time_millis() as i64,
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result);
+
+    let response = task_queue_permission_http_response(&headers, &state.token, || decision);
+    debug!(
+        session_id = %session_id,
+        status = response.status().as_u16(),
+        "permission request decision completed"
+    );
+    response
 }
 
 async fn handle_hook_event(
@@ -10063,27 +11583,29 @@ async fn wait_for_paste_ready(
 
 async fn create_launch_session(
     terminal_backend: Arc<TerminalBackendState>,
+    session_restore_service: Option<Arc<SessionRestoreService>>,
     app_handle: Option<tauri::AppHandle>,
     mut request: CoreCreateSessionRequest,
     deferred_prompt: Option<String>,
     ready_timeout: std::time::Duration,
-) -> std::result::Result<String, String> {
-    let (session_id, _, _) = create_backend_session_with_deadline(
+) -> std::result::Result<(String, Option<String>), String> {
+    let (session_id, _, _, resolved_model_id) = create_backend_session_with_deadline(
         terminal_backend.clone(),
+        session_restore_service.clone(),
         app_handle.clone(),
         request.clone(),
     )
     .await?;
 
     let Some(prompt) = deferred_prompt else {
-        return Ok(session_id);
+        return Ok((session_id, resolved_model_id));
     };
 
     if wait_for_paste_ready(terminal_backend.clone(), &session_id, ready_timeout).await? {
         submit_text_to_session(terminal_backend.backend(), &session_id, &prompt)
             .await
             .map_err(|error| error.to_string())?;
-        return Ok(session_id);
+        return Ok((session_id, resolved_model_id));
     }
 
     warn!(
@@ -10098,35 +11620,81 @@ async fn create_launch_session(
     .await?;
 
     request.initial_prompt = Some(prompt);
-    let (session_id, _, _) =
-        create_backend_session_with_deadline(terminal_backend, app_handle, request).await?;
-    Ok(session_id)
+    let (session_id, _, _, resolved_model_id) = create_backend_session_with_deadline(
+        terminal_backend,
+        session_restore_service,
+        app_handle,
+        request,
+    )
+    .await?;
+    Ok((session_id, resolved_model_id))
 }
 
+/// 所有 orchestrator 侧的会话创建都汇到这里（launch_task 两次创建路径 + runner），
+/// 因此出生凭证落库也放在这一层的成功出口——上层任何新增调用点自动获得凭证。
 async fn create_backend_session_with_deadline(
     terminal_backend: Arc<TerminalBackendState>,
+    session_restore_service: Option<Arc<SessionRestoreService>>,
     app_handle: Option<tauri::AppHandle>,
     request: CoreCreateSessionRequest,
-) -> std::result::Result<(String, Arc<dyn TerminalBackend>, bool), String> {
+) -> std::result::Result<(String, Arc<dyn TerminalBackend>, bool, Option<String>), String> {
     let launch_id = request.launch_id.clone();
+    let observation_request = request.clone();
     let recover_state = terminal_backend.clone();
     let recover_handle = app_handle.clone();
     let mut create_task = tokio::task::spawn_blocking(move || match recover_handle {
         Some(handle) => recover_state
             .create_session_with_recovery(&handle, request)
-            .map(|created| (created.session_id, created.backend, created.reused_existing))
+            .map(|created| {
+                (
+                    created.session_id,
+                    created.backend,
+                    created.reused_existing,
+                    created.resolved_model_id,
+                )
+            })
             .map_err(|error| error.to_string()),
         None => {
             let backend = recover_state.backend();
             backend
-                .create_session(request)
-                .map(|session_id| (session_id, backend, false))
+                .create_session_with_outcome(request)
+                .map(|outcome| {
+                    (
+                        outcome.session_id,
+                        backend,
+                        outcome.reused_existing,
+                        outcome.resolved_model_id,
+                    )
+                })
                 .map_err(|error| error.to_string())
         }
     });
 
     match tokio::time::timeout(CREATE_LAUNCH_DEADLINE, &mut create_task).await {
-        Ok(result) => result.map_err(|error| error.to_string())?,
+        Ok(result) => {
+            let (session_id, backend, reused_existing, resolved_model_id) =
+                result.map_err(|error| error.to_string())??;
+            // 出生凭证必须在 session id 返回给调用方之前落进 SQLite（与 Tauri 命令 /
+            // REST 两条路径同款 fail-closed 语义）。缺凭证的会话在 app 重启后被
+            // identity-mismatch 永久拦下，无法自动接管。
+            if let Some(restore_service) = session_restore_service {
+                let persist_backend = backend.clone();
+                let persist_session_id = session_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    cc_panes_core::services::persist_created_session_or_cleanup(
+                        persist_backend.as_ref(),
+                        restore_service.as_ref(),
+                        &observation_request,
+                        &persist_session_id,
+                        reused_existing,
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            }
+            Ok((session_id, backend, reused_existing, resolved_model_id))
+        }
         Err(_) => {
             if let Some(launch_id) = launch_id {
                 let cancel_backend = terminal_backend.backend();
@@ -10138,7 +11706,7 @@ async fn create_backend_session_with_deadline(
                 });
             }
             tokio::spawn(async move {
-                if let Ok(Ok((session_id, backend, reused_existing))) = create_task.await {
+                if let Ok(Ok((session_id, backend, reused_existing, _))) = create_task.await {
                     let _ = tokio::task::spawn_blocking(move || {
                         if reused_existing {
                             backend.release_session(&session_id)
@@ -10227,6 +11795,7 @@ struct DirectiveRuntime {
     session_state_machine: Arc<cc_panes_core::services::SessionStateMachine>,
     task_binding_service: Arc<crate::services::TaskBindingService>,
     pending_directives: Arc<Mutex<PendingDirectiveMap>>,
+    pipe_event_service: Arc<PipeEventService>,
 }
 
 impl DirectiveRuntime {
@@ -10236,6 +11805,7 @@ impl DirectiveRuntime {
             session_state_machine: state.session_state_machine.clone(),
             task_binding_service: state.task_binding_service.clone(),
             pending_directives: state.pending_directives.clone(),
+            pipe_event_service: state.pipe_event_service.clone(),
         }
     }
 }
@@ -10254,8 +11824,10 @@ pub struct PendingDirective {
     leader_binding_id: String,
     worker_binding_id: String,
     worker_session_id: String,
+    workspace_id: String,
     message: String,
     submit: bool,
+    attempt: u32,
     queued_at: std::time::Instant,
 }
 
@@ -10420,6 +11992,23 @@ fn record_directive_event(
 
 fn record_discarded_directives(runtime: &DirectiveRuntime, discarded: Vec<DiscardedDirective>) {
     for discarded in discarded {
+        emit_pipe_event(
+            &runtime.pipe_event_service,
+            PipeEventSpec::new(
+                discarded.directive.id.clone(),
+                discarded.directive.workspace_id.clone(),
+                PipeEventKind::Message,
+                PipeEventPhase::Failed,
+            )
+            .attempt(discarded.directive.attempt)
+            .bindings(
+                Some(&discarded.directive.leader_binding_id),
+                Some(&discarded.directive.worker_binding_id),
+            )
+            .sessions(None, Some(&discarded.directive.worker_session_id))
+            .summary("directive redelivery failed")
+            .reason(Some(discarded.reason)),
+        );
         record_directive_event(
             runtime,
             &discarded.directive,
@@ -10495,10 +12084,38 @@ async fn dispatch_directive(
     directive: PendingDirective,
     source: DirectiveDeliverySource,
 ) -> DirectiveAttempt {
+    let mut directive = directive;
+    if matches!(source, DirectiveDeliverySource::Redelivery) {
+        directive.attempt = directive.attempt.saturating_add(1);
+    }
+    let emit = |phase: PipeEventPhase, summary: &str, reason: Option<&str>| {
+        emit_pipe_event(
+            &runtime.pipe_event_service,
+            PipeEventSpec::new(
+                directive.id.clone(),
+                directive.workspace_id.clone(),
+                PipeEventKind::Message,
+                phase,
+            )
+            .attempt(directive.attempt)
+            .bindings(
+                Some(&directive.leader_binding_id),
+                Some(&directive.worker_binding_id),
+            )
+            .sessions(None, Some(&directive.worker_session_id))
+            .summary(summary)
+            .reason(reason),
+        );
+    };
     let status = match query_directive_session_status(&runtime, &directive.worker_session_id).await
     {
         Ok(status) => status,
         Err(error) => {
+            emit(
+                PipeEventPhase::Failed,
+                "directive status lookup failed",
+                Some(&error),
+            );
             record_directive_event(&runtime, &directive, "failed", Some(&error));
             return DirectiveAttempt::Failed(format!("读取 worker 状态失败: {}", error));
         }
@@ -10506,6 +12123,7 @@ async fn dispatch_directive(
 
     match status {
         Some(SessionStatus::Idle | SessionStatus::WaitingInput) => {
+            emit(PipeEventPhase::Flowing, "directive flowing", None);
             match deliver_directive_text(&runtime, &directive).await {
                 Ok(()) => {
                     record_directive_event(
@@ -10517,9 +12135,15 @@ async fn dispatch_directive(
                         },
                         None,
                     );
+                    emit(PipeEventPhase::Delivered, "directive delivered", None);
                     DirectiveAttempt::Delivered
                 }
                 Err(error) => {
+                    emit(
+                        PipeEventPhase::Failed,
+                        "directive delivery failed",
+                        Some(&error),
+                    );
                     record_directive_event(&runtime, &directive, "failed", Some(&error));
                     DirectiveAttempt::Failed(format!("投递失败: {}", error))
                 }
@@ -10545,6 +12169,7 @@ async fn dispatch_directive(
                 )
             };
             record_discarded_directives(&runtime, enqueue_result.discarded);
+            emit(PipeEventPhase::Queued, "directive queued", None);
             record_directive_event(&runtime, &directive, "queued", None);
             info!(
                 session_id = %directive.worker_session_id,
@@ -10575,6 +12200,11 @@ async fn dispatch_directive(
                 &directive.worker_session_id,
                 "worker session error",
             );
+            emit(
+                PipeEventPhase::Failed,
+                "worker session error",
+                Some("worker session error"),
+            );
             record_directive_event(&runtime, &directive, "failed", Some("worker session error"));
             DirectiveAttempt::Failed("worker session error".to_string())
         }
@@ -10583,6 +12213,11 @@ async fn dispatch_directive(
                 &runtime,
                 &directive.worker_session_id,
                 "worker session exited",
+            );
+            emit(
+                PipeEventPhase::Failed,
+                "worker session exited",
+                Some("worker session exited"),
             );
             record_directive_event(
                 &runtime,
@@ -10597,6 +12232,11 @@ async fn dispatch_directive(
                 &runtime,
                 &directive.worker_session_id,
                 "worker session not found",
+            );
+            emit(
+                PipeEventPhase::Failed,
+                "worker session not found",
+                Some("worker session not found"),
             );
             record_directive_event(
                 &runtime,
@@ -10620,10 +12260,12 @@ async fn flush_ready_pending_directives(runtime: DirectiveRuntime, target_sessio
     };
     record_discarded_directives(&runtime, batch.discarded);
     for directive in batch.directives {
-        match deliver_directive_text(&runtime, &directive).await {
-            Ok(()) => record_directive_event(&runtime, &directive, "redelivered", None),
-            Err(error) => record_directive_event(&runtime, &directive, "failed", Some(&error)),
-        }
+        let _ = dispatch_directive(
+            runtime.clone(),
+            directive,
+            DirectiveDeliverySource::Redelivery,
+        )
+        .await;
     }
 }
 
@@ -10860,125 +12502,338 @@ const PENDING_REPORT_SCAN_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Clone)]
 pub struct PendingWorkerReport {
     worker: TaskBinding,
+    correlation_id: String,
+    workspace_id: String,
+    attempt: u32,
     queued_at: std::time::Instant,
 }
 
 /// key = leader 的 PTY session_id（与 StateTransition.pty_session_id 同域）
 pub type PendingReportMap = HashMap<String, Vec<PendingWorkerReport>>;
 
-#[derive(Debug, PartialEq, Eq)]
-struct ExpiredPendingReport {
-    worker_id: String,
+#[derive(Debug, Clone)]
+struct DroppedPendingReport {
+    report: PendingWorkerReport,
+    leader_session_id: String,
+    reason: &'static str,
     age_secs: u64,
 }
 
 struct PendingEnqueueResult {
     queue_len: usize,
-    expired: Vec<ExpiredPendingReport>,
+    accepted: bool,
+    dropped: Vec<DroppedPendingReport>,
 }
 
 struct PendingReportBatch {
     reports: Vec<PendingWorkerReport>,
-    expired: Vec<ExpiredPendingReport>,
+    dropped: Vec<DroppedPendingReport>,
 }
 
 fn pending_report_expired(report: &PendingWorkerReport, now: std::time::Instant) -> bool {
     now.saturating_duration_since(report.queued_at).as_secs() > PENDING_REPORT_TTL_SECS
 }
 
-fn expired_pending_report(
+fn dropped_pending_report(
     report: &PendingWorkerReport,
+    leader_session_id: &str,
+    reason: &'static str,
     now: std::time::Instant,
-) -> ExpiredPendingReport {
-    ExpiredPendingReport {
-        worker_id: report.worker.id.clone(),
+) -> DroppedPendingReport {
+    DroppedPendingReport {
+        report: report.clone(),
+        leader_session_id: leader_session_id.to_string(),
+        reason,
         age_secs: now.saturating_duration_since(report.queued_at).as_secs(),
     }
 }
 
 /// 入队：TTL 剪枝 → 同 worker.id 去重（保留最新）→ push → 超上限丢最老。
+fn enqueue_pending_report_at_attempt(
+    map: &mut PendingReportMap,
+    leader_session_id: &str,
+    worker: TaskBinding,
+    attempt: u32,
+    now: std::time::Instant,
+) -> PendingEnqueueResult {
+    enqueue_pending_report_with_queued_at(map, leader_session_id, worker, attempt, now, now)
+}
+
+fn enqueue_pending_report_with_queued_at(
+    map: &mut PendingReportMap,
+    leader_session_id: &str,
+    worker: TaskBinding,
+    attempt: u32,
+    now: std::time::Instant,
+    queued_at: std::time::Instant,
+) -> PendingEnqueueResult {
+    let queue = map.entry(leader_session_id.to_string()).or_default();
+    let mut dropped = Vec::new();
+    queue.retain(|report| {
+        if pending_report_expired(report, now) {
+            dropped.push(dropped_pending_report(
+                report,
+                leader_session_id,
+                "expired",
+                now,
+            ));
+            false
+        } else if report.worker.id == worker.id {
+            if report.queued_at > queued_at {
+                return true;
+            }
+            dropped.push(dropped_pending_report(
+                report,
+                leader_session_id,
+                "superseded",
+                now,
+            ));
+            false
+        } else {
+            true
+        }
+    });
+
+    if queue
+        .iter()
+        .any(|report| report.worker.id == worker.id && report.queued_at > queued_at)
+    {
+        return PendingEnqueueResult {
+            queue_len: queue.len(),
+            accepted: false,
+            dropped,
+        };
+    }
+
+    queue.push(PendingWorkerReport {
+        correlation_id: report_correlation_id(&worker),
+        workspace_id: pipe_workspace_id(
+            worker.workspace_name.as_deref(),
+            Some(&worker.project_path),
+        ),
+        worker,
+        attempt,
+        queued_at,
+    });
+    if queue.len() > PENDING_REPORT_MAX_PER_LEADER {
+        let dropped_report = queue.remove(0);
+        dropped.push(dropped_pending_report(
+            &dropped_report,
+            leader_session_id,
+            "queue-overflow",
+            now,
+        ));
+    }
+    PendingEnqueueResult {
+        queue_len: queue.len(),
+        accepted: true,
+        dropped,
+    }
+}
+
+#[cfg(test)]
 fn enqueue_pending_report(
     map: &mut PendingReportMap,
     leader_session_id: &str,
     worker: TaskBinding,
     now: std::time::Instant,
 ) -> PendingEnqueueResult {
-    let queue = map.entry(leader_session_id.to_string()).or_default();
-    let mut expired = Vec::new();
-    queue.retain(|report| {
-        if pending_report_expired(report, now) {
-            expired.push(expired_pending_report(report, now));
-            false
-        } else {
-            report.worker.id != worker.id
-        }
-    });
-    queue.push(PendingWorkerReport {
-        worker,
-        queued_at: now,
-    });
-    if queue.len() > PENDING_REPORT_MAX_PER_LEADER {
-        let dropped = queue.remove(0);
-        warn!(
-            leader_session_id,
-            dropped_worker_id = %dropped.worker.id,
-            "pending worker report queue overflow; dropped oldest"
-        );
-    }
-    PendingEnqueueResult {
-        queue_len: queue.len(),
-        expired,
-    }
+    enqueue_pending_report_at_attempt(map, leader_session_id, worker, 0, now)
 }
 
-/// 取走并清空该 leader 的全部排队 report（TTL 过滤）
 fn take_pending_reports(
     map: &mut PendingReportMap,
     leader_session_id: &str,
     now: std::time::Instant,
 ) -> PendingReportBatch {
     let mut reports = Vec::new();
-    let mut expired = Vec::new();
+    let mut dropped = Vec::new();
     for report in map.remove(leader_session_id).unwrap_or_default() {
         if pending_report_expired(&report, now) {
-            expired.push(expired_pending_report(&report, now));
+            dropped.push(dropped_pending_report(
+                &report,
+                leader_session_id,
+                "expired",
+                now,
+            ));
         } else {
             reports.push(report);
         }
     }
-    PendingReportBatch { reports, expired }
+    PendingReportBatch { reports, dropped }
 }
 
-fn record_expired_pending_reports(
+/// 在 worker metadata 上记 `reportDropped`：回执确定送不出去时的可见标记，
+/// 与队列丢弃（`record_dropped_pending_reports`）同一口径。
+fn mark_report_dropped(
     task_binding_service: &crate::services::TaskBindingService,
-    expired: &[ExpiredPendingReport],
+    worker: &TaskBinding,
+) {
+    if let Err(error) = task_binding_service.update_patch(
+        &worker.id,
+        serde_json::json!({ "metadata": { "reportDropped": true } }),
+    ) {
+        warn!(
+            worker_id = %worker.id,
+            %error,
+            "failed to persist dropped worker report metadata"
+        );
+    }
+}
+
+fn report_correlation_id(worker: &TaskBinding) -> String {
+    worker
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("dispatchEnvelope"))
+        .and_then(|envelope| envelope.get("taskId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("report:{}", worker.id))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReportPipeEvent<'a> {
+    leader: Option<&'a TaskBinding>,
+    leader_session_id: Option<&'a str>,
+    attempt: u32,
+    phase: PipeEventPhase,
+    summary: &'a str,
+    reason: Option<&'a str>,
+}
+
+fn emit_pipe_event_once(state: &AppState, spec: PipeEventSpec) {
+    if spec.phase == PipeEventPhase::Failed
+        && !claim_report_failure(
+            &state.failed_report_events,
+            &spec.correlation_id,
+            spec.attempt,
+        )
+    {
+        return;
+    }
+    emit_pipe_event(&state.pipe_event_service, spec);
+}
+
+fn claim_report_failure(
+    failed_report_events: &Mutex<HashSet<(String, u32)>>,
+    correlation_id: &str,
+    attempt: u32,
+) -> bool {
+    failed_report_events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert((correlation_id.to_string(), attempt))
+}
+
+fn is_delivery_failure_reason(reason: &str) -> bool {
+    reason != "superseded"
+}
+
+fn emit_report_pipe_event(state: &AppState, worker: &TaskBinding, event: ReportPipeEvent<'_>) {
+    let spec = PipeEventSpec::new(
+        report_correlation_id(worker),
+        pipe_workspace_id(worker.workspace_name.as_deref(), Some(&worker.project_path)),
+        PipeEventKind::Report,
+        event.phase,
+    )
+    .attempt(event.attempt)
+    .bindings(
+        Some(&worker.id),
+        event.leader.map(|binding| binding.id.as_str()),
+    )
+    .sessions(worker.session_id.as_deref(), event.leader_session_id)
+    .summary(event.summary)
+    .reason(event.reason);
+    emit_pipe_event_once(state, spec);
+}
+
+fn record_dropped_pending_reports(
+    task_binding_service: &crate::services::TaskBindingService,
+    dropped: &[DroppedPendingReport],
 ) -> usize {
     let mut updated = 0;
-    for report in expired {
+    for dropped_report in dropped {
         warn!(
-            worker_id = %report.worker_id,
-            age_secs = report.age_secs,
-            "pending worker report expired before delivery"
+            worker_id = %dropped_report.report.worker.id,
+            reason = dropped_report.reason,
+            age_secs = dropped_report.age_secs,
+            "pending worker report dropped before delivery"
         );
+        if !is_delivery_failure_reason(dropped_report.reason) {
+            continue;
+        }
         match task_binding_service.update_patch(
-            &report.worker_id,
+            &dropped_report.report.worker.id,
             serde_json::json!({ "metadata": { "reportDropped": true } }),
         ) {
             Ok(_) => updated += 1,
             Err(error) => warn!(
-                worker_id = %report.worker_id,
-                age_secs = report.age_secs,
+                worker_id = %dropped_report.report.worker.id,
+                reason = dropped_report.reason,
+                age_secs = dropped_report.age_secs,
                 error = %error,
-                "failed to persist expired worker report metadata"
+                "failed to persist dropped worker report metadata"
             ),
         }
     }
     updated
 }
 
+fn emit_dropped_pending_report_events(state: &AppState, dropped: &[DroppedPendingReport]) {
+    for dropped_report in dropped {
+        if !is_delivery_failure_reason(dropped_report.reason) {
+            continue;
+        }
+        let report = &dropped_report.report;
+        emit_pipe_event_once(
+            state,
+            PipeEventSpec::new(
+                report.correlation_id.clone(),
+                report.workspace_id.clone(),
+                PipeEventKind::Report,
+                PipeEventPhase::Failed,
+            )
+            .attempt(report.attempt)
+            .bindings(Some(&report.worker.id), report.worker.parent_id.as_deref())
+            .sessions(
+                report.worker.session_id.as_deref(),
+                Some(&dropped_report.leader_session_id),
+            )
+            .summary("worker report delivery failed")
+            .reason(Some(dropped_report.reason)),
+        );
+    }
+}
+
 /// 丢弃该 leader 的全部排队 report，返回丢弃条数
-fn clear_pending_reports(map: &mut PendingReportMap, leader_session_id: &str) -> usize {
-    map.remove(leader_session_id).map_or(0, |queue| queue.len())
+fn clear_pending_reports(
+    map: &mut PendingReportMap,
+    leader_session_id: &str,
+) -> Vec<PendingWorkerReport> {
+    map.remove(leader_session_id).unwrap_or_default()
+}
+
+fn clear_pending_reports_and_emit(
+    state: &AppState,
+    leader_session_id: &str,
+    reason: &'static str,
+) -> usize {
+    let reports = {
+        let mut map = state
+            .pending_worker_reports
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        clear_pending_reports(&mut map, leader_session_id)
+    };
+    let now = std::time::Instant::now();
+    let dropped = reports
+        .iter()
+        .map(|report| dropped_pending_report(report, leader_session_id, reason, now))
+        .collect::<Vec<_>>();
+    record_dropped_pending_reports(&state.task_binding_service, &dropped);
+    emit_dropped_pending_report_events(state, &dropped);
+    dropped.len()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -11016,7 +12871,8 @@ async fn flush_pending_reports(state: AppState, leader_session_id: String) {
             .unwrap_or_else(|e| e.into_inner());
         take_pending_reports(&mut map, &leader_session_id, std::time::Instant::now())
     };
-    record_expired_pending_reports(&state.task_binding_service, &batch.expired);
+    record_dropped_pending_reports(&state.task_binding_service, &batch.dropped);
+    emit_dropped_pending_report_events(&state, &batch.dropped);
     if batch.reports.is_empty() {
         return;
     }
@@ -11027,7 +12883,13 @@ async fn flush_pending_reports(state: AppState, leader_session_id: String) {
     );
     for report in batch.reports {
         let worker_id = report.worker.id.clone();
-        let result = send_worker_report_to_leader(state.clone(), report.worker).await;
+        let result = send_worker_report_to_leader_with_attempt_and_queued_at(
+            state.clone(),
+            report.worker,
+            report.attempt.saturating_add(1),
+            Some(report.queued_at),
+        )
+        .await;
         debug!(
             leader_session_id,
             worker_id,
@@ -11061,25 +12923,61 @@ fn read_session_status_for_automatic_submit(
         .map_err(|error| error.to_string())
 }
 
-fn enqueue_and_recheck(
+fn enqueue_and_recheck_with_queued_at(
     state: &AppState,
+    leader: &TaskBinding,
     leader_session_id: &str,
     worker: &TaskBinding,
+    attempt: u32,
     reason: &'static str,
+    queued_at: Option<std::time::Instant>,
 ) -> LeaderReportResult {
     let enqueue_result = {
         let mut map = state
             .pending_worker_reports
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        enqueue_pending_report(
-            &mut map,
-            leader_session_id,
-            worker.clone(),
-            std::time::Instant::now(),
-        )
+        match queued_at {
+            Some(queued_at) => enqueue_pending_report_with_queued_at(
+                &mut map,
+                leader_session_id,
+                worker.clone(),
+                attempt,
+                std::time::Instant::now(),
+                queued_at,
+            ),
+            None => enqueue_pending_report_at_attempt(
+                &mut map,
+                leader_session_id,
+                worker.clone(),
+                attempt,
+                std::time::Instant::now(),
+            ),
+        }
     };
-    record_expired_pending_reports(&state.task_binding_service, &enqueue_result.expired);
+    if !enqueue_result.accepted {
+        debug!(
+            worker_id = %worker.id,
+            leader_session_id,
+            attempt,
+            "stale pending worker report was superseded by a newer snapshot"
+        );
+        return LeaderReportResult::queued("superseded by newer report");
+    }
+    record_dropped_pending_reports(&state.task_binding_service, &enqueue_result.dropped);
+    emit_dropped_pending_report_events(state, &enqueue_result.dropped);
+    emit_report_pipe_event(
+        state,
+        worker,
+        ReportPipeEvent {
+            leader: Some(leader),
+            leader_session_id: Some(leader_session_id),
+            attempt,
+            phase: PipeEventPhase::Queued,
+            summary: "worker report queued",
+            reason: Some(reason),
+        },
+    );
     info!(
         worker_id = %worker.id,
         leader_session_id,
@@ -11132,13 +13030,16 @@ async fn scan_pending_reports_once(state: &AppState) {
                 flush_pending_reports(state.clone(), leader_session_id).await;
             }
             PendingFlushAction::Clear => {
-                let dropped = {
-                    let mut map = state
-                        .pending_worker_reports
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    clear_pending_reports(&mut map, &leader_session_id)
-                };
+                let dropped = clear_pending_reports_and_emit(
+                    state,
+                    &leader_session_id,
+                    match status {
+                        None => "leader-unavailable",
+                        Some(SessionStatus::Error) => "leader-error",
+                        Some(SessionStatus::Exited) => "leader-exited",
+                        _ => "leader-unavailable",
+                    },
+                );
                 if dropped > 0 {
                     warn!(
                         session_id = %leader_session_id,
@@ -11207,11 +13108,191 @@ fn notify_leader_on_terminal_status(
     });
 }
 
+/// dsh leader 的 session_id 前缀：`dsh:<workspaceKey>:<dshSessionId>`。
+/// 与 PTY session id（UUID）从不冲突，投递侧按它分流。
+const DSH_LEADER_PREFIX: &str = "dsh:";
+
+/// 识别「当前正在跑轮次的 dsh 会话」并编成 leader session_id。
+///
+/// 见 `pick_running_session` 的说明：agent 调工具的那一刻它的会话必然
+/// `running: true`。多实例时逐个查，取第一个有 running 会话的实例。
+async fn resolve_dsh_leader_session(
+    dsh_service: &Arc<cc_panes_core::services::DshService>,
+) -> std::result::Result<String, String> {
+    let instances = dsh_service.list();
+    if instances.is_empty() {
+        return Err("没有正在运行的 dsh 实例".to_string());
+    }
+    let mut errors = Vec::new();
+    for instance in &instances {
+        match crate::commands::dsh_workspace_sync::list_sessions(instance.port).await {
+            Ok(sessions) => {
+                if let Some(session) =
+                    crate::commands::dsh_workspace_sync::pick_running_session(&sessions)
+                {
+                    return Ok(format!(
+                        "{DSH_LEADER_PREFIX}{}:{}",
+                        instance.workspace_key, session.session_id
+                    ));
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", instance.workspace_key)),
+        }
+    }
+    if errors.is_empty() {
+        Err(
+            "没有任何 dsh 会话处于 running 状态（该调用必须由 dsh 会话内的 agent 发起）"
+                .to_string(),
+        )
+    } else {
+        Err(format!("查询 dsh 会话失败: {}", errors.join("; ")))
+    }
+}
+
+/// 把 worker 回执投递给 dsh leader：解析实例端口 → `session.prompt`。
+///
+/// 实例没在跑就诚实丢弃并在 worker metadata 记 `reportDropped`（与队列 TTL
+/// 过期同口径）——补投需要 dsh 生命周期事件源，超出当前批次。
+async fn send_worker_report_to_dsh_leader(
+    state: &AppState,
+    worker: &TaskBinding,
+    leader: &TaskBinding,
+    leader_session_id: &str,
+    attempt: u32,
+) -> LeaderReportResult {
+    let emit = |phase: PipeEventPhase, summary: &str, reason: Option<&str>| {
+        emit_report_pipe_event(
+            state,
+            worker,
+            ReportPipeEvent {
+                leader: Some(leader),
+                leader_session_id: Some(leader_session_id),
+                attempt,
+                phase,
+                summary,
+                reason,
+            },
+        );
+    };
+
+    // 前缀已校验；剩余形如 `<workspaceKey>:<dshSessionId>`，workspaceKey
+    // 本身不含冒号（目录名清洗过），从左切第一个冒号即可。
+    let rest = &leader_session_id[DSH_LEADER_PREFIX.len()..];
+    let Some((workspace_key, dsh_session_id)) = rest.split_once(':') else {
+        warn!(
+            worker_id = %worker.id,
+            leader_id = %leader.id,
+            session_id = %leader_session_id,
+            "worker report skipped: malformed dsh leader session id"
+        );
+        emit(
+            PipeEventPhase::Failed,
+            "worker report delivery failed",
+            Some("malformed dsh leader session id"),
+        );
+        return LeaderReportResult::skipped("malformed dsh leader session id");
+    };
+
+    // 端口每次实例启动都变，投递时实时解析，绝不缓存。
+    let Some(instance) = state
+        .dsh_service
+        .list()
+        .into_iter()
+        .find(|i| i.workspace_key == workspace_key)
+    else {
+        warn!(
+            worker_id = %worker.id,
+            leader_id = %leader.id,
+            workspace_key = %workspace_key,
+            "worker report skipped: dsh instance not running"
+        );
+        emit(
+            PipeEventPhase::Failed,
+            "worker report delivery failed",
+            Some("dsh instance not running"),
+        );
+        mark_report_dropped(&state.task_binding_service, worker);
+        return LeaderReportResult::skipped("dsh instance not running");
+    };
+
+    let summary = worker
+        .completion_summary
+        .as_deref()
+        .filter(|summary| !summary.trim().is_empty())
+        .map(|summary| sanitize_pty_line(summary, 500))
+        .unwrap_or_else(|| "(no summary)".to_string());
+    let line = format!(
+        "[worker-report] id={} status={} summary={}",
+        worker.id, worker.status, summary
+    );
+
+    emit(PipeEventPhase::Flowing, "worker report flowing", None);
+    match crate::commands::dsh_workspace_sync::prompt_session(instance.port, dsh_session_id, &line)
+        .await
+    {
+        Ok(()) => {
+            info!(
+                worker_id = %worker.id,
+                leader_id = %leader.id,
+                session_id = %leader_session_id,
+                "worker report delivered to dsh leader session"
+            );
+            emit(PipeEventPhase::Delivered, "worker report delivered", None);
+            LeaderReportResult::sent()
+        }
+        Err(e) => {
+            warn!(
+                worker_id = %worker.id,
+                leader_id = %leader.id,
+                session_id = %leader_session_id,
+                err = %e,
+                "worker report skipped: dsh session.prompt failed"
+            );
+            emit(
+                PipeEventPhase::Failed,
+                "worker report delivery failed",
+                Some(&format!("dsh session.prompt failed: {e}")),
+            );
+            mark_report_dropped(&state.task_binding_service, worker);
+            LeaderReportResult::skipped(format!("dsh session.prompt failed: {e}"))
+        }
+    }
+}
+
 async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> LeaderReportResult {
+    send_worker_report_to_leader_with_attempt(state, worker, 0).await
+}
+
+async fn send_worker_report_to_leader_with_attempt(
+    state: AppState,
+    worker: TaskBinding,
+    attempt: u32,
+) -> LeaderReportResult {
+    send_worker_report_to_leader_with_attempt_and_queued_at(state, worker, attempt, None).await
+}
+
+async fn send_worker_report_to_leader_with_attempt_and_queued_at(
+    state: AppState,
+    worker: TaskBinding,
+    attempt: u32,
+    queued_at: Option<std::time::Instant>,
+) -> LeaderReportResult {
     let Some(parent_id) = worker.parent_id.clone() else {
         debug!(
             worker_id = %worker.id,
             "worker report skipped: worker has no parent binding"
+        );
+        emit_report_pipe_event(
+            &state,
+            &worker,
+            ReportPipeEvent {
+                leader: None,
+                leader_session_id: None,
+                attempt,
+                phase: PipeEventPhase::Failed,
+                summary: "worker report delivery failed",
+                reason: Some("worker has no parent"),
+            },
         );
         return LeaderReportResult::skipped("worker has no parent");
     };
@@ -11224,6 +13305,18 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 leader_id = %parent_id,
                 "worker report skipped: leader binding not found"
             );
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: None,
+                    leader_session_id: None,
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some("leader not found"),
+                },
+            );
             return LeaderReportResult::skipped("leader not found");
         }
         Err(e) => {
@@ -11233,7 +13326,20 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 err = %e,
                 "worker report skipped: failed to load leader binding"
             );
-            return LeaderReportResult::skipped(format!("failed to load leader: {}", e));
+            let reason = format!("failed to load leader: {e}");
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: None,
+                    leader_session_id: None,
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some(&reason),
+                },
+            );
+            return LeaderReportResult::skipped(reason);
         }
     };
 
@@ -11243,8 +13349,34 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
             leader_id = %leader.id,
             "worker report skipped: leader has no session id"
         );
+        emit_report_pipe_event(
+            &state,
+            &worker,
+            ReportPipeEvent {
+                leader: Some(&leader),
+                leader_session_id: None,
+                attempt,
+                phase: PipeEventPhase::Failed,
+                summary: "worker report delivery failed",
+                reason: Some("leader session missing"),
+            },
+        );
         return LeaderReportResult::skipped("leader session missing");
     };
+
+    // dsh leader（`dsh:<workspaceKey>:<sessionId>`）不走 PTY 链路：它没有
+    // PTY 状态可查，也没有 SessionStateMachine 事件源可驱动排队补投。
+    // 投递改为调它的 `session.prompt`（mode=queue，它忙时在自己侧排队）。
+    if leader_session_id.starts_with(DSH_LEADER_PREFIX) {
+        return send_worker_report_to_dsh_leader(
+            &state,
+            &worker,
+            &leader,
+            &leader_session_id,
+            attempt,
+        )
+        .await;
+    }
 
     let leader_status = match read_session_status_for_automatic_submit(&state, &leader_session_id) {
         Ok(status) => status,
@@ -11256,6 +13388,18 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 err = %e,
                 "worker report skipped: failed to read leader session status"
             );
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: Some(&leader),
+                    leader_session_id: Some(&leader_session_id),
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some(&format!("failed to read leader status: {e}")),
+                },
+            );
             return LeaderReportResult::skipped(format!("failed to read leader status: {}", e));
         }
     };
@@ -11266,6 +13410,18 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
             leader_id = %leader.id,
             session_id = %leader_session_id,
             "worker report skipped: leader session not found"
+        );
+        emit_report_pipe_event(
+            &state,
+            &worker,
+            ReportPipeEvent {
+                leader: Some(&leader),
+                leader_session_id: Some(&leader_session_id),
+                attempt,
+                phase: PipeEventPhase::Failed,
+                summary: "worker report delivery failed",
+                reason: Some("leader session not found"),
+            },
         );
         return LeaderReportResult::skipped("leader session not found");
     };
@@ -11284,7 +13440,15 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 status = ?status,
                 "worker report queued: leader is busy"
             );
-            return enqueue_and_recheck(&state, &leader_session_id, &worker, "leader busy");
+            return enqueue_and_recheck_with_queued_at(
+                &state,
+                &leader,
+                &leader_session_id,
+                &worker,
+                attempt,
+                "leader busy",
+                queued_at,
+            );
         }
         SessionStatus::Initializing => {
             debug!(
@@ -11293,21 +13457,19 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 session_id = %leader_session_id,
                 "worker report queued: leader session is initializing"
             );
-            return enqueue_and_recheck(
+            return enqueue_and_recheck_with_queued_at(
                 &state,
+                &leader,
                 &leader_session_id,
                 &worker,
+                attempt,
                 "leader session initializing",
+                queued_at,
             );
         }
         SessionStatus::Error => {
-            let dropped = {
-                let mut map = state
-                    .pending_worker_reports
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                clear_pending_reports(&mut map, &leader_session_id)
-            };
+            let dropped =
+                clear_pending_reports_and_emit(&state, &leader_session_id, "leader-error");
             warn!(
                 worker_id = %worker.id,
                 leader_id = %leader.id,
@@ -11315,22 +13477,41 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 dropped_pending = dropped,
                 "worker report skipped: leader session is in error state"
             );
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: Some(&leader),
+                    leader_session_id: Some(&leader_session_id),
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some("leader session error"),
+                },
+            );
             return LeaderReportResult::skipped("leader session error");
         }
         SessionStatus::Exited => {
-            let dropped = {
-                let mut map = state
-                    .pending_worker_reports
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                clear_pending_reports(&mut map, &leader_session_id)
-            };
+            let dropped =
+                clear_pending_reports_and_emit(&state, &leader_session_id, "leader-exited");
             warn!(
                 worker_id = %worker.id,
                 leader_id = %leader.id,
                 session_id = %leader_session_id,
                 dropped_pending = dropped,
                 "worker report skipped: leader session exited"
+            );
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: Some(&leader),
+                    leader_session_id: Some(&leader_session_id),
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some("leader session exited"),
+                },
             );
             return LeaderReportResult::skipped("leader session exited");
         }
@@ -11347,6 +13528,18 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
         worker.id, worker.status, summary
     );
 
+    emit_report_pipe_event(
+        &state,
+        &worker,
+        ReportPipeEvent {
+            leader: Some(&leader),
+            leader_session_id: Some(&leader_session_id),
+            attempt,
+            phase: PipeEventPhase::Flowing,
+            summary: "worker report flowing",
+            reason: None,
+        },
+    );
     match submit_text_to_session(state.terminal_backend.backend(), &leader_session_id, &line).await
     {
         Ok(()) => {
@@ -11355,6 +13548,18 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 leader_id = %leader.id,
                 session_id = %leader_session_id,
                 "worker report sent to leader"
+            );
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: Some(&leader),
+                    leader_session_id: Some(&leader_session_id),
+                    attempt,
+                    phase: PipeEventPhase::Delivered,
+                    summary: "worker report delivered",
+                    reason: None,
+                },
             );
             LeaderReportResult::sent()
         }
@@ -11366,7 +13571,20 @@ async fn send_worker_report_to_leader(state: AppState, worker: TaskBinding) -> L
                 err = %e,
                 "worker report failed to submit to leader"
             );
-            LeaderReportResult::skipped(format!("submit failed: {}", e))
+            let reason = format!("submit failed: {e}");
+            emit_report_pipe_event(
+                &state,
+                &worker,
+                ReportPipeEvent {
+                    leader: Some(&leader),
+                    leader_session_id: Some(&leader_session_id),
+                    attempt,
+                    phase: PipeEventPhase::Failed,
+                    summary: "worker report delivery failed",
+                    reason: Some(&reason),
+                },
+            );
+            LeaderReportResult::skipped(reason)
         }
     }
 }
@@ -11398,6 +13616,10 @@ mod tests {
         kills: Mutex<Vec<String>>,
         ready: AtomicBool,
         sequence: AtomicUsize,
+        /// 后端是否具备凭证能力（老 daemon 为 false，此时创建路径不写凭证）
+        claims: AtomicBool,
+        /// 模拟 claim-capable daemon 漏发凭证：persist 必须 fail-closed 并清掉会话
+        omit_provenance: AtomicBool,
     }
 
     impl TerminalBackend for LaunchPromptTestBackend {
@@ -11480,6 +13702,372 @@ mod tests {
         {
             Ok(None)
         }
+
+        fn claims_supported(&self) -> bool {
+            self.claims.load(Ordering::SeqCst)
+        }
+
+        fn session_provenance(
+            &self,
+            session_id: &str,
+        ) -> cc_panes_core::utils::AppResult<Option<cc_panes_core::models::TerminalSessionProvenance>>
+        {
+            if self.omit_provenance.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            Ok(Some(cc_panes_core::models::TerminalSessionProvenance {
+                session_id: session_id.to_string(),
+                daemon_generation: 11,
+                birth_nonce: format!("nonce-{session_id}"),
+                origin_instance_id: Some("inst-orch".to_string()),
+                origin_layout_id: Some("layout-1".to_string()),
+                origin_tab_id: Some("tab-1".to_string()),
+                origin_terminal_pane_id: Some("leaf-1".to_string()),
+                project_path: "/tmp/project".to_string(),
+                runtime_kind: "local".to_string(),
+                cli_tool: "claude".to_string(),
+                resume_id: None,
+                created_at_ms: 1_234,
+            }))
+        }
+    }
+
+    /// `Database::new_in_memory` 是 core 内部的 `#[cfg(test)]`，下游 crate 用不了；
+    /// 跟 terminal_commands 的持久化测试一样走 `new_fallback`（内存库）。
+    fn make_session_restore_service() -> (Arc<SessionRestoreService>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app_paths = Arc::new(AppPaths::new(Some(
+            tmp.path().to_string_lossy().to_string(),
+        )));
+        let db =
+            Arc::new(cc_panes_core::repository::Database::new_fallback().expect("fallback db"));
+        (Arc::new(SessionRestoreService::new(db, app_paths)), tmp)
+    }
+
+    /// launch_task 派发的会话必须写出生凭证：缺凭证的会话重启后被 identity-mismatch
+    /// 永久拦下（实测缺凭证会话里 41/47 是 launch_task 派的 wsl/codex worker）。
+    #[tokio::test]
+    async fn launch_task_persists_session_provenance() {
+        let backend = Arc::new(LaunchPromptTestBackend::default());
+        backend.claims.store(true, Ordering::SeqCst);
+        let state = Arc::new(TerminalBackendState::new(backend.clone()));
+        let (restore, _tmp) = make_session_restore_service();
+
+        let (session_id, _) = create_launch_session(
+            state,
+            Some(restore.clone()),
+            None,
+            launch_prompt_test_request(),
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .expect("create launch session");
+
+        assert_eq!(session_id, "launch-session-1");
+        assert!(
+            restore
+                .list_sessions_missing_provenance()
+                .expect("query missing")
+                .is_empty(),
+            "凭证行必须在 session id 返回前落库"
+        );
+        let saved = restore.load_sessions().expect("load sessions");
+        let row = saved
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .expect("observation row");
+        assert_eq!(row.daemon_generation, Some(11));
+        assert_eq!(row.birth_nonce.as_deref(), Some("nonce-launch-session-1"));
+    }
+
+    /// 老 daemon 没有凭证能力：跳过，且绝不能因此把会话清理掉。
+    #[tokio::test]
+    async fn launch_task_skips_provenance_without_claims_support() {
+        let backend = Arc::new(LaunchPromptTestBackend::default());
+        let state = Arc::new(TerminalBackendState::new(backend.clone()));
+        let (restore, _tmp) = make_session_restore_service();
+
+        let (session_id, _) = create_launch_session(
+            state,
+            Some(restore.clone()),
+            None,
+            launch_prompt_test_request(),
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .expect("create launch session");
+
+        assert_eq!(session_id, "launch-session-1");
+        assert!(restore.load_sessions().expect("load").is_empty());
+        assert!(backend
+            .kills
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty());
+    }
+
+    /// fail-closed：凭证落不了库就杀掉刚建的会话并把错误抛给调用方，不静默吞掉。
+    #[tokio::test]
+    async fn launch_task_kills_session_when_provenance_persist_fails() {
+        let backend = Arc::new(LaunchPromptTestBackend::default());
+        backend.claims.store(true, Ordering::SeqCst);
+        backend.omit_provenance.store(true, Ordering::SeqCst);
+        let state = Arc::new(TerminalBackendState::new(backend.clone()));
+        let (restore, _tmp) = make_session_restore_service();
+
+        let error = create_launch_session(
+            state,
+            Some(restore.clone()),
+            None,
+            launch_prompt_test_request(),
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .expect_err("must fail closed");
+
+        assert!(error.contains("provenance"), "unexpected error: {error}");
+        assert_eq!(
+            backend
+                .kills
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_slice(),
+            ["launch-session-1"]
+        );
+        assert!(restore.load_sessions().expect("load").is_empty());
+    }
+
+    /// launch 超时回收的观察点：三种回收动作各记一条，测试按到达顺序核对。
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReclaimEvent {
+        CancelLaunch(String),
+        KillWithReason(String, KillReason),
+        Release(String),
+    }
+
+    /// 慢后端：create 阻塞在闸门上直到测试放行，之后才交出 session id。
+    /// 超时分支的回收动作（cancel_launch + 后台按 reused_existing 分流）
+    /// 全部记进 channel，供测试断言。
+    struct SlowLaunchTestBackend {
+        /// 测试放行前 create 一直阻塞——保证 deadline 必然先于创建完成触发。
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        reused_existing: bool,
+        events: tokio::sync::mpsc::UnboundedSender<ReclaimEvent>,
+    }
+
+    impl TerminalBackend for SlowLaunchTestBackend {
+        fn create_session(
+            &self,
+            _request: CoreCreateSessionRequest,
+        ) -> cc_panes_core::utils::AppResult<String> {
+            if let Some(gate) = self
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                let _ = gate.recv();
+            }
+            Ok("slow-session-1".to_string())
+        }
+
+        fn create_session_with_outcome(
+            &self,
+            request: CoreCreateSessionRequest,
+        ) -> cc_panes_core::utils::AppResult<cc_panes_core::services::CreateSessionOutcome>
+        {
+            let session_id = self.create_session(request)?;
+            Ok(cc_panes_core::services::CreateSessionOutcome {
+                session_id,
+                reused_existing: self.reused_existing,
+                resolved_model_id: None,
+            })
+        }
+
+        fn write(&self, _session_id: &str, _data: &str) -> cc_panes_core::utils::AppResult<()> {
+            Ok(())
+        }
+
+        fn submit_text_to_session(
+            &self,
+            _session_id: &str,
+            _text: &str,
+        ) -> cc_panes_core::utils::AppResult<()> {
+            Ok(())
+        }
+
+        fn resize(
+            &self,
+            _session_id: &str,
+            _cols: u16,
+            _rows: u16,
+        ) -> cc_panes_core::utils::AppResult<()> {
+            Ok(())
+        }
+
+        fn kill(&self, session_id: &str) -> cc_panes_core::utils::AppResult<()> {
+            let _ = self.events.send(ReclaimEvent::KillWithReason(
+                session_id.to_string(),
+                KillReason::Unknown,
+            ));
+            Ok(())
+        }
+
+        fn kill_with_reason(
+            &self,
+            session_id: &str,
+            reason: KillReason,
+        ) -> cc_panes_core::utils::AppResult<()> {
+            let _ = self
+                .events
+                .send(ReclaimEvent::KillWithReason(session_id.to_string(), reason));
+            Ok(())
+        }
+
+        fn cancel_launch(&self, launch_id: &str) -> cc_panes_core::utils::AppResult<()> {
+            let _ = self
+                .events
+                .send(ReclaimEvent::CancelLaunch(launch_id.to_string()));
+            Ok(())
+        }
+
+        fn release_session(&self, session_id: &str) -> cc_panes_core::utils::AppResult<()> {
+            let _ = self
+                .events
+                .send(ReclaimEvent::Release(session_id.to_string()));
+            Ok(())
+        }
+
+        fn get_all_status(&self) -> cc_panes_core::utils::AppResult<Vec<SessionStatusInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn get_session_status(
+            &self,
+            _session_id: &str,
+        ) -> cc_panes_core::utils::AppResult<Option<SessionStatusInfo>> {
+            Ok(None)
+        }
+
+        fn get_session_output(
+            &self,
+            session_id: &str,
+            _lines: usize,
+        ) -> cc_panes_core::utils::AppResult<cc_panes_core::services::terminal_service::SessionOutput>
+        {
+            Ok(cc_panes_core::services::terminal_service::SessionOutput {
+                session_id: session_id.to_string(),
+                lines: Vec::new(),
+            })
+        }
+
+        fn get_session_replay_snapshot(
+            &self,
+            _session_id: &str,
+        ) -> cc_panes_core::utils::AppResult<Option<cc_panes_core::models::TerminalReplaySnapshot>>
+        {
+            Ok(None)
+        }
+    }
+
+    /// 跑一次必然超时的创建，回收动作按到达顺序收集。
+    ///
+    /// `CREATE_LAUNCH_DEADLINE` 是 50s 常量（不可注入），所以走虚拟时钟：
+    /// `start_paused` 下由 `advance` 显式跨过 deadline。后端阻塞在闸门上，
+    /// 直到超时分支已返回后才放行——「超时先于创建完成」的现场因此确定复现，
+    /// 不依赖任何 sleep 竞速。
+    async fn run_launch_timeout(reused_existing: bool) -> (String, Vec<ReclaimEvent>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(SlowLaunchTestBackend {
+            gate: Mutex::new(Some(gate_rx)),
+            reused_existing,
+            events: tx,
+        });
+        let state = Arc::new(TerminalBackendState::new(backend));
+
+        let mut launch = tokio::spawn(create_backend_session_with_deadline(
+            state,
+            None,
+            None,
+            launch_prompt_test_request(),
+        ));
+
+        // 让 spawn_blocking 真的开始跑（并卡在闸门上），再跨过 deadline。
+        tokio::task::yield_now().await;
+        tokio::time::advance(CREATE_LAUNCH_DEADLINE + std::time::Duration::from_secs(1)).await;
+
+        // Ok 分支带 `Arc<dyn TerminalBackend>`（无 Debug），不能用 expect_err。
+        let error = match (&mut launch).await.expect("launch task joins") {
+            Err(error) => error,
+            Ok((session_id, ..)) => {
+                panic!("slow backend must trip the launch deadline, got {session_id}")
+            }
+        };
+
+        // 超时已返回给调用方，现在才让创建落地——回收必须由后台任务补做。
+        drop(gate_tx);
+
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            match rx.recv().await {
+                Some(event) => events.push(event),
+                None => break,
+            }
+        }
+        (error, events)
+    }
+
+    /// 新建会话超时：cancel_launch 先发，后台创建落地后按 LaunchTimeout 杀掉——
+    /// 漏掉任一步就是一条无人引用、却真实在跑的孤儿 PTY。
+    #[tokio::test(start_paused = true)]
+    async fn launch_timeout_cancels_launch_and_kills_fresh_session() {
+        let (error, events) = run_launch_timeout(false).await;
+
+        assert!(
+            error.starts_with("[LAUNCH_TIMEOUT]"),
+            "错误必须带可识别前缀，前端据此分流：{error}"
+        );
+        assert!(
+            error.contains(&CREATE_LAUNCH_DEADLINE.as_millis().to_string()),
+            "错误应报出实际超时预算：{error}"
+        );
+        assert_eq!(
+            events[0],
+            ReclaimEvent::CancelLaunch("launch-id".to_string()),
+            "cancel_launch 必须用请求里的 launch_id"
+        );
+        assert_eq!(
+            events[1],
+            ReclaimEvent::KillWithReason("slow-session-1".to_string(), KillReason::LaunchTimeout),
+            "新建会话必须真杀，且 reason 是 LaunchTimeout（前端据此保留标签）"
+        );
+    }
+
+    /// 复用既有会话超时：只放写权限，**绝不能杀**——那是用户还在用的活会话，
+    /// 杀掉等于「启动慢了一下，正在跑的 agent 没了」。
+    #[tokio::test(start_paused = true)]
+    async fn launch_timeout_releases_reused_session_without_killing_it() {
+        let (error, events) = run_launch_timeout(true).await;
+
+        assert!(error.starts_with("[LAUNCH_TIMEOUT]"), "unexpected: {error}");
+        assert_eq!(
+            events[0],
+            ReclaimEvent::CancelLaunch("launch-id".to_string())
+        );
+        assert_eq!(
+            events[1],
+            ReclaimEvent::Release("slow-session-1".to_string())
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ReclaimEvent::KillWithReason(..))),
+            "复用路径出现 kill = 杀掉用户的活会话：{events:?}"
+        );
     }
 
     fn launch_prompt_test_request() -> CoreCreateSessionRequest {
@@ -11574,8 +14162,9 @@ mod tests {
         backend.ready.store(true, Ordering::SeqCst);
         let state = Arc::new(TerminalBackendState::new(backend.clone()));
 
-        let session_id = create_launch_session(
+        let (session_id, _) = create_launch_session(
             state,
+            None,
             None,
             launch_prompt_test_request(),
             Some("first\nsecond".to_string()),
@@ -11606,8 +14195,9 @@ mod tests {
         let backend = Arc::new(LaunchPromptTestBackend::default());
         let state = Arc::new(TerminalBackendState::new(backend.clone()));
 
-        let session_id = create_launch_session(
+        let (session_id, _) = create_launch_session(
             state,
+            None,
             None,
             launch_prompt_test_request(),
             Some("first\nsecond".to_string()),
@@ -11800,6 +14390,7 @@ mod tests {
                         tab_id: None,
                         workspace_name: None,
                         cli_tool: None,
+                        worker_kind: None,
                         metadata: None,
                     })
                     .expect("register worker")
@@ -11808,16 +14399,62 @@ mod tests {
         (leader, workers)
     }
 
-    fn directive_test_runtime(
+    #[test]
+    fn mcp_register_plan_worker_params_parses_optional_worker_kind() {
+        let params: McpRegisterPlanWorkerParams = serde_json::from_value(serde_json::json!({
+            "sessionId": "pty-1",
+            "projectPath": "D:/repo",
+            "workerKind": "reviewer"
+        }))
+        .expect("params with workerKind should parse");
+        assert_eq!(params.worker_kind.as_deref(), Some("reviewer"));
+
+        let params: McpRegisterPlanWorkerParams = serde_json::from_value(serde_json::json!({
+            "sessionId": "pty-1",
+            "projectPath": "D:/repo"
+        }))
+        .expect("params without workerKind should parse");
+        assert_eq!(params.worker_kind, None);
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingPipeEmitter {
+        events: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl cc_panes_core::events::EventEmitter for RecordingPipeEmitter {
+        fn emit(&self, _event: &str, payload: serde_json::Value) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(payload);
+            Ok(())
+        }
+    }
+
+    fn directive_test_runtime_with_events(
         backend: Arc<DirectiveTestBackend>,
         service: Arc<crate::services::TaskBindingService>,
-    ) -> DirectiveRuntime {
-        DirectiveRuntime {
+    ) -> (DirectiveRuntime, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let emitter = RecordingPipeEmitter {
+            events: events.clone(),
+        };
+        let runtime = DirectiveRuntime {
             terminal_backend: Arc::new(TerminalBackendState::new(backend)),
             session_state_machine: Arc::new(cc_panes_core::services::SessionStateMachine::new()),
             task_binding_service: service,
             pending_directives: Arc::new(Mutex::new(PendingDirectiveMap::new())),
-        }
+            pipe_event_service: Arc::new(PipeEventService::new(Arc::new(emitter))),
+        };
+        (runtime, events)
+    }
+
+    fn directive_test_runtime(
+        backend: Arc<DirectiveTestBackend>,
+        service: Arc<crate::services::TaskBindingService>,
+    ) -> DirectiveRuntime {
+        directive_test_runtime_with_events(backend, service).0
     }
 
     fn test_pending_directive(
@@ -11833,8 +14470,10 @@ mod tests {
             leader_binding_id: leader_id.to_string(),
             worker_binding_id: worker_id.to_string(),
             worker_session_id: session_id.to_string(),
+            workspace_id: "workspace-test".to_string(),
             message: format!("message-{logical_key}"),
             submit: true,
+            attempt: 0,
             queued_at,
         }
     }
@@ -12444,6 +15083,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_directive_status_emits_a_failed_pipe_event() {
+        for (session_id, status) in [
+            ("worker-exited", Some(SessionStatus::Exited)),
+            ("worker-missing", None),
+        ] {
+            let service = directive_test_service();
+            let (leader, workers) = register_directive_plan(&service, &[session_id]);
+            let backend = Arc::new(DirectiveTestBackend::default());
+            if let Some(status) = status {
+                backend.set_status(session_id, status);
+            }
+            let (runtime, events) = directive_test_runtime_with_events(backend, service);
+            let directive = test_pending_directive(
+                &leader.id,
+                &workers[0].id,
+                session_id,
+                &leader.id,
+                std::time::Instant::now(),
+            );
+
+            assert!(matches!(
+                dispatch_directive(runtime, directive, DirectiveDeliverySource::Initial).await,
+                DirectiveAttempt::Failed(_)
+            ));
+            let events = events.lock().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["kind"], "message");
+            assert_eq!(events[0]["phase"], "failed");
+            assert_eq!(events[0]["fromBinding"], leader.id);
+            assert_eq!(events[0]["toBinding"], workers[0].id);
+        }
+    }
+
+    #[tokio::test]
     async fn draft_directive_uses_bracketed_paste_without_cr() {
         let service = directive_test_service();
         let (leader, workers) = register_directive_plan(&service, &["worker-draft"]);
@@ -12747,8 +15420,20 @@ mod tests {
 
         drop(first);
 
-        let second = bind_non_inheritable_listener(addr).expect("rebind fixed port");
-        assert_eq!(second.local_addr().expect("second listener addr"), addr);
+        for attempt in 0..=20 {
+            match bind_non_inheritable_listener(addr) {
+                Ok(second) => {
+                    assert_eq!(second.local_addr().expect("second listener addr"), addr);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 20 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("rebind fixed port: {error}"),
+            }
+        }
+
+        unreachable!("bounded listener rebind loop must return or panic");
     }
 
     #[cfg(windows)]
@@ -12800,6 +15485,69 @@ mod tests {
         assert!(!verify_token(&headers, "abc123"));
     }
 
+    #[test]
+    fn task_queue_permission_request_route_path_is_stable() {
+        assert_eq!(
+            TASK_QUEUE_PERMISSION_REQUEST_PATH,
+            "/api/task-queue/permission-request"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_queue_permission_request_http_contract_requires_bearer_and_exact_allow() {
+        use cc_panes_core::services::UnattendedPermissionDecision;
+
+        let unauthorized = task_queue_permission_http_response(
+            &HeaderMap::new(),
+            "secret",
+            || -> std::result::Result<UnattendedPermissionDecision, String> {
+                panic!("unauthorized requests must not reach the responder")
+            },
+        );
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer secret".parse().unwrap());
+        for decision in [
+            UnattendedPermissionDecision::AllowNew,
+            UnattendedPermissionDecision::AllowExisting,
+        ] {
+            let response = task_queue_permission_http_response(&headers, "secret", || {
+                Ok::<_, String>(decision)
+            });
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("allow response body");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "hookSpecificOutput": {
+                        "decision": { "behavior": "allow" }
+                    }
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn task_queue_permission_request_http_contract_maps_no_decision_and_errors_to_204() {
+        use cc_panes_core::services::UnattendedPermissionDecision;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer secret".parse().unwrap());
+
+        let no_decision = task_queue_permission_http_response(&headers, "secret", || {
+            Ok::<_, String>(UnattendedPermissionDecision::NoDecision)
+        });
+        assert_eq!(no_decision.status(), StatusCode::NO_CONTENT);
+
+        let error = task_queue_permission_http_response(&headers, "secret", || {
+            Err::<UnattendedPermissionDecision, _>("repository unavailable".to_string())
+        });
+        assert_eq!(error.status(), StatusCode::NO_CONTENT);
+    }
+
     fn test_pending_report_worker(id: &str) -> TaskBinding {
         TaskBinding {
             id: id.to_string(),
@@ -12822,6 +15570,7 @@ mod tests {
             completion_summary: Some(format!("summary-{id}")),
             exit_code: None,
             sort_order: 0,
+            worker_kind: None,
             metadata: None,
             created_at: "2026-07-04T00:00:00Z".to_string(),
             updated_at: "2026-07-04T00:00:00Z".to_string(),
@@ -12838,10 +15587,161 @@ mod tests {
         let result = enqueue_pending_report(&mut map, "leader-s", updated, now);
 
         assert_eq!(result.queue_len, 1);
-        assert!(result.expired.is_empty());
+        assert_eq!(result.dropped.len(), 1);
+        assert_eq!(result.dropped[0].reason, "superseded");
+        assert_eq!(result.dropped[0].report.worker.id, "w1");
         let queue = map.get("leader-s").expect("queue exists");
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].worker.completion_summary.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn stale_flush_requeue_does_not_replace_newer_worker_snapshot() {
+        let mut map = PendingReportMap::new();
+        let first_queued_at = std::time::Instant::now();
+        enqueue_pending_report_at_attempt(
+            &mut map,
+            "leader-s",
+            test_pending_report_worker("w1"),
+            1,
+            first_queued_at,
+        );
+        let batch = take_pending_reports(&mut map, "leader-s", first_queued_at);
+        let newer_queued_at = first_queued_at + std::time::Duration::from_secs(1);
+        let mut newer = test_pending_report_worker("w1");
+        newer.completion_summary = Some("newer".to_string());
+        let newer_result =
+            enqueue_pending_report_at_attempt(&mut map, "leader-s", newer, 2, newer_queued_at);
+        assert!(newer_result.accepted);
+
+        let stale_result = enqueue_pending_report_with_queued_at(
+            &mut map,
+            "leader-s",
+            batch.reports[0].worker.clone(),
+            2,
+            newer_queued_at,
+            batch.reports[0].queued_at,
+        );
+        assert!(!stale_result.accepted);
+        assert!(stale_result.dropped.is_empty());
+        let queue = map.get("leader-s").expect("newer queue remains");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].worker.completion_summary.as_deref(), Some("newer"));
+        assert_eq!(queue[0].queued_at, newer_queued_at);
+    }
+
+    #[test]
+    fn superseded_pending_report_is_not_delivery_failure() {
+        assert!(!is_delivery_failure_reason("superseded"));
+        assert!(is_delivery_failure_reason("expired"));
+        assert!(is_delivery_failure_reason("leader-exited"));
+
+        let db = Arc::new(
+            cc_panes_core::repository::Database::new_fallback().expect("fallback database"),
+        );
+        let service = crate::services::TaskBindingService::new(Arc::new(
+            cc_panes_core::repository::TaskBindingRepository::new(db),
+        ));
+        let worker = service
+            .create(crate::models::task_binding::CreateTaskBindingRequest {
+                title: "worker".to_string(),
+                role: Some(crate::models::task_binding::TaskBindingRole::Worker),
+                parent_id: Some("leader-1".to_string()),
+                plan_path: None,
+                normalized_plan_path: None,
+                prompt: None,
+                session_id: Some("worker-session".to_string()),
+                resume_id: None,
+                pane_id: None,
+                tab_id: None,
+                todo_id: None,
+                project_path: "D:/repo".to_string(),
+                workspace_name: None,
+                cli_tool: Some("codex".to_string()),
+                worker_kind: None,
+                metadata: Some(serde_json::json!({ "kept": true })),
+            })
+            .expect("create worker binding");
+        let now = std::time::Instant::now();
+        let mut map = PendingReportMap::new();
+        enqueue_pending_report(&mut map, "leader-s", worker.clone(), now);
+        let mut updated = worker.clone();
+        updated.completion_summary = Some("newer".to_string());
+        let result = enqueue_pending_report(&mut map, "leader-s", updated, now);
+        assert_eq!(record_dropped_pending_reports(&service, &result.dropped), 0);
+        let persisted = service
+            .get(&worker.id)
+            .expect("load binding")
+            .expect("binding exists");
+        assert_eq!(persisted.metadata.expect("metadata")["kept"], true);
+        assert!(is_delivery_failure_reason("superseded") == false);
+    }
+
+    #[test]
+    fn report_failure_event_claim_is_idempotent_by_correlation_and_attempt() {
+        let failures = Mutex::new(HashSet::new());
+        assert!(claim_report_failure(&failures, "correlation-1", 3));
+        assert!(!claim_report_failure(&failures, "correlation-1", 3));
+        assert!(claim_report_failure(&failures, "correlation-1", 4));
+        assert!(claim_report_failure(&failures, "correlation-2", 3));
+    }
+
+    #[test]
+    fn pending_report_drop_reasons_preserve_report_identity() {
+        let mut map = PendingReportMap::new();
+        let now = std::time::Instant::now();
+        let mut first = test_pending_report_worker("w1");
+        first.workspace_name = Some("workspace-a".to_string());
+        first.metadata = Some(serde_json::json!({
+            "dispatchEnvelope": { "taskId": "correlation-1" }
+        }));
+        let first_result =
+            enqueue_pending_report_at_attempt(&mut map, "leader-s", first.clone(), 7, now);
+        assert!(first_result.dropped.is_empty());
+
+        let second_result = enqueue_pending_report_at_attempt(&mut map, "leader-s", first, 8, now);
+        assert_eq!(second_result.dropped.len(), 1);
+        let superseded = &second_result.dropped[0];
+        assert_eq!(superseded.reason, "superseded");
+        assert_eq!(superseded.report.correlation_id, "correlation-1");
+        assert_eq!(superseded.report.workspace_id, "workspace-a");
+        assert_eq!(superseded.report.attempt, 7);
+        assert_eq!(
+            superseded.report.worker.parent_id.as_deref(),
+            Some("leader-1")
+        );
+        assert_eq!(
+            superseded.report.worker.session_id.as_deref(),
+            Some("session-w1")
+        );
+
+        let mut overflow_map = PendingReportMap::new();
+        for index in 0..=PENDING_REPORT_MAX_PER_LEADER {
+            enqueue_pending_report_at_attempt(
+                &mut overflow_map,
+                "leader-s",
+                test_pending_report_worker(&format!("w{index}")),
+                index as u32,
+                now,
+            );
+        }
+        let overflow = overflow_map
+            .get("leader-s")
+            .expect("overflow queue")
+            .first()
+            .expect("queue remains");
+        assert_eq!(overflow.worker.id, "w1");
+        let dropped = enqueue_pending_report_at_attempt(
+            &mut overflow_map,
+            "leader-s",
+            test_pending_report_worker("w-final"),
+            99,
+            now,
+        );
+        assert_eq!(dropped.dropped.len(), 1);
+        assert_eq!(dropped.dropped[0].reason, "queue-overflow");
+        assert_eq!(dropped.dropped[0].report.worker.id, "w1");
+        assert_eq!(dropped.dropped[0].report.attempt, 1);
     }
 
     #[test]
@@ -12877,9 +15777,9 @@ mod tests {
         let batch = take_pending_reports(&mut map, "leader-s", later);
         assert_eq!(batch.reports.len(), 1);
         assert_eq!(batch.reports[0].worker.id, "w2");
-        assert_eq!(batch.expired.len(), 1);
-        assert_eq!(batch.expired[0].worker_id, "w1");
-        assert!(batch.expired[0].age_secs > PENDING_REPORT_TTL_SECS);
+        assert_eq!(batch.dropped.len(), 1);
+        assert_eq!(batch.dropped[0].report.worker.id, "w1");
+        assert!(batch.dropped[0].age_secs > PENDING_REPORT_TTL_SECS);
         assert!(!map.contains_key("leader-s"));
 
         // 空 map 再取
@@ -12914,6 +15814,7 @@ mod tests {
                 project_path: "D:/repo".to_string(),
                 workspace_name: None,
                 cli_tool: Some("codex".to_string()),
+                worker_kind: None,
                 metadata: Some(serde_json::json!({ "kept": true })),
             })
             .expect("create worker binding");
@@ -12923,7 +15824,7 @@ mod tests {
         let later = now + std::time::Duration::from_secs(PENDING_REPORT_TTL_SECS + 1);
 
         let result = enqueue_pending_report(&mut map, "leader-s", worker.clone(), later);
-        assert_eq!(record_expired_pending_reports(&service, &result.expired), 1);
+        assert_eq!(record_dropped_pending_reports(&service, &result.dropped), 1);
         assert_eq!(result.queue_len, 1);
 
         let persisted = service
@@ -12992,8 +15893,9 @@ mod tests {
         enqueue_pending_report(&mut map, "leader-s", test_pending_report_worker("w1"), now);
         enqueue_pending_report(&mut map, "leader-s", test_pending_report_worker("w2"), now);
 
-        assert_eq!(clear_pending_reports(&mut map, "leader-s"), 2);
-        assert_eq!(clear_pending_reports(&mut map, "leader-s"), 0);
+        let dropped = clear_pending_reports(&mut map, "leader-s");
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(clear_pending_reports(&mut map, "leader-s").len(), 0);
     }
 
     #[test]
@@ -13568,26 +16470,205 @@ mod tests {
 
     #[test]
     fn test_parse_launch_cli_tool_supported_values() {
-        assert_eq!(parse_launch_cli_tool(None).unwrap(), CliTool::Claude);
+        let registry = CliToolRegistry::with_builtin_adapters();
         assert_eq!(
-            parse_launch_cli_tool(Some("codex")).unwrap(),
+            parse_launch_cli_tool(&registry, None).unwrap(),
+            CliTool::Claude
+        );
+        for (id, expected) in [
+            ("codex", CliTool::Codex),
+            ("opencode", CliTool::Opencode),
+            ("grok", CliTool::Grok),
+            ("pi", CliTool::Pi),
+            ("cursor", CliTool::Cursor),
+        ] {
+            assert_eq!(
+                parse_launch_cli_tool(&registry, Some(id)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_launch_cli_tool(&registry, Some("  CoDeX ")).unwrap(),
             CliTool::Codex
         );
         assert_eq!(
-            parse_launch_cli_tool(Some("opencode")).unwrap(),
-            CliTool::Opencode
+            parse_launch_cli_tool(&registry, Some("  CuRsOr ")).unwrap(),
+            CliTool::Cursor
         );
-        assert_eq!(parse_launch_cli_tool(Some("grok")).unwrap(), CliTool::Grok);
     }
 
     #[test]
     fn test_parse_launch_cli_tool_rejects_non_orchestrated_tools() {
-        let kimi = parse_launch_cli_tool(Some("kimi")).unwrap_err();
-        let glm = parse_launch_cli_tool(Some("glm")).unwrap_err();
+        let registry = CliToolRegistry::with_builtin_adapters();
+        let kimi = parse_launch_cli_tool(&registry, Some("kimi")).unwrap_err();
+        let glm = parse_launch_cli_tool(&registry, Some("glm")).unwrap_err();
         assert!(kimi.contains("not supported by launch_task yet"));
         assert!(glm.contains("not supported by launch_task yet"));
-        // opencode 现已放行，不应再被拒绝
-        assert!(parse_launch_cli_tool(Some("opencode")).is_ok());
+        // opencode / cursor 现已放行，不应再被拒绝
+        assert!(parse_launch_cli_tool(&registry, Some("opencode")).is_ok());
+        assert!(parse_launch_cli_tool(&registry, Some("cursor")).is_ok());
+    }
+
+    /// `none` 与未注册 id 都必须报「未知」，不能因为 `from_id("none")` 能解析
+    /// 就被当成一个可编排的 CLI 放进来。
+    #[test]
+    fn test_parse_launch_cli_tool_rejects_none_and_unknown() {
+        let registry = CliToolRegistry::with_builtin_adapters();
+        assert!(parse_launch_cli_tool(&registry, Some("none"))
+            .unwrap_err()
+            .contains("Unknown cliTool"));
+        assert!(
+            parse_launch_cli_tool(&registry, Some("definitely-not-a-cli"))
+                .unwrap_err()
+                .contains("Unknown cliTool")
+        );
+    }
+
+    /// 准入白名单从硬编码换成 registry 能力位后，仍未验证编排链路的 CLI 必须
+    /// **逐个**保持被拒。cursor 已在 0.12.x 放行，不再列入。
+    #[test]
+    fn test_parse_launch_cli_tool_keeps_remaining_legacy_rejections() {
+        let registry = CliToolRegistry::with_builtin_adapters();
+        for tool in ["kimi", "glm", "gemini"] {
+            let error = parse_launch_cli_tool(&registry, Some(tool))
+                .expect_err(&format!("{tool} must stay rejected"));
+            assert!(
+                error.contains("not supported by launch_task yet"),
+                "{tool}: unexpected error {error}"
+            );
+        }
+    }
+
+    /// registry 是生产契约（`with_builtin_adapters` 全量注册）。但准入判定现在
+    /// 依赖它，所以要钉死残缺 registry 的方向：**fail-closed，一律拒绝**，
+    /// 绝不能因为查不到 adapter 就放行。
+    #[test]
+    fn test_parse_launch_cli_tool_is_fail_closed_on_empty_registry() {
+        let registry = CliToolRegistry::new();
+        for tool in [None, Some("claude"), Some("codex")] {
+            assert!(
+                parse_launch_cli_tool(&registry, tool).is_err(),
+                "empty registry must reject {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_session_id_must_match_the_parent_binding_when_both_are_known() {
+        assert_eq!(
+            reconcile_parent_session_id("parent-a", None, Some("session-a")).unwrap(),
+            Some("session-a".to_string())
+        );
+        assert_eq!(
+            reconcile_parent_session_id("parent-a", Some("session-a"), Some("session-a")).unwrap(),
+            Some("session-a".to_string())
+        );
+
+        let error = reconcile_parent_session_id(
+            "parent-a",
+            Some("session-requested"),
+            Some("session-bound"),
+        )
+        .unwrap_err();
+        assert!(error.contains("不一致"));
+    }
+
+    #[test]
+    fn dispatch_envelope_persists_before_and_after_session_creation() {
+        let service = directive_test_service();
+        let mut plan = TaskDispatchService::default()
+            .plan(TaskDispatchRequest {
+                cli_tool: Some("gemini".to_string()),
+                project_path: "D:/repo".to_string(),
+                workspace_name: Some("workspace-a".to_string()),
+                profile_id: Some("profile-a".to_string()),
+                runtime_kind: Some("local".to_string()),
+                prompt: Some("implement the task".to_string()),
+                resume_id: None,
+                parent_binding_id: Some("leader-a".to_string()),
+                parent_session_id: Some("leader-session".to_string()),
+            })
+            .expect("plan dispatch");
+        let dispatch_task_id = plan.envelope.task_id.clone();
+        let binding = service
+            .create(CreateTaskBindingRequest {
+                title: "repo (gemini)".to_string(),
+                role: Some(TaskBindingRole::Task),
+                parent_id: Some("leader-a".to_string()),
+                plan_path: None,
+                normalized_plan_path: None,
+                prompt: Some("implement the task".to_string()),
+                session_id: None,
+                resume_id: None,
+                pane_id: None,
+                tab_id: None,
+                todo_id: None,
+                project_path: "D:/repo".to_string(),
+                workspace_name: Some("workspace-a".to_string()),
+                cli_tool: Some("gemini".to_string()),
+                worker_kind: None,
+                metadata: None,
+            })
+            .expect("create pending binding");
+
+        plan.attach_binding_id(binding.id.clone());
+        let running = service
+            .update(
+                &binding.id,
+                UpdateTaskBindingRequest {
+                    session_id: Some("pty-gemini".to_string()),
+                    status: Some(TaskBindingStatus::Running),
+                    metadata: Some(dispatch_binding_metadata(&plan.envelope)),
+                    ..Default::default()
+                },
+            )
+            .expect("backfill session");
+
+        let envelope = &running.metadata.as_ref().expect("metadata")["dispatchEnvelope"];
+        assert_eq!(running.session_id.as_deref(), Some("pty-gemini"));
+        assert_eq!(running.status, TaskBindingStatus::Running);
+        assert_eq!(envelope["taskId"], dispatch_task_id);
+        assert_eq!(envelope["bindingId"], binding.id);
+        assert_eq!(envelope["resolvedCliTool"], "gemini");
+        assert_eq!(envelope["mcp"]["supported"], false);
+
+        let parsed = dispatch_envelope_from_binding(&running).expect("parse dispatch envelope");
+        assert_eq!(parsed.task_id, dispatch_task_id);
+        assert_eq!(parsed.binding_id.as_deref(), Some(binding.id.as_str()));
+        assert_eq!(parsed.resolved_cli_tool, "gemini");
+    }
+
+    #[test]
+    fn dispatch_task_environment_exposes_only_valid_dispatch_context() {
+        let env = dispatch_task_environment(Some("binding-a"), Some("dispatch-a"))
+            .expect("dispatch environment");
+        assert_eq!(
+            env.get("CC_PANES_TASK_BINDING_ID"),
+            Some(&"binding-a".to_string())
+        );
+        assert_eq!(
+            env.get("CC_PANES_DISPATCH_TASK_ID"),
+            Some(&"dispatch-a".to_string())
+        );
+        assert!(dispatch_task_environment(Some("  "), None).is_none());
+    }
+
+    #[test]
+    fn dispatch_response_backfill_never_resurrects_terminal_binding() {
+        assert_eq!(
+            dispatch_running_status(TaskBindingStatus::Pending),
+            Some(TaskBindingStatus::Running)
+        );
+        assert_eq!(
+            dispatch_running_status(TaskBindingStatus::Running),
+            Some(TaskBindingStatus::Running)
+        );
+        assert_eq!(
+            dispatch_running_status(TaskBindingStatus::Waiting),
+            Some(TaskBindingStatus::Running)
+        );
+        assert_eq!(dispatch_running_status(TaskBindingStatus::Completed), None);
+        assert_eq!(dispatch_running_status(TaskBindingStatus::Failed), None);
     }
 
     #[test]
@@ -13612,6 +16693,8 @@ mod tests {
         let router = McpToolHandler::tool_router();
 
         for name in [
+            "dispatch_task",
+            "get_task_dispatch",
             "list_launch_profiles",
             "create_runtime_config",
             "delete_launch_profile",
@@ -13630,6 +16713,10 @@ mod tests {
 
         let launch = &router.map["launch_task"].attr;
         assert!(launch.input_schema["properties"]["profileId"].is_object());
+
+        let dispatch = &router.map["dispatch_task"].attr;
+        assert!(dispatch.input_schema["properties"]["cliTool"].is_object());
+        assert!(dispatch.input_schema["properties"]["parentBindingId"].is_object());
     }
 
     #[test]
@@ -13640,6 +16727,158 @@ mod tests {
         let error = ensure_mcp_yolo_profile_allowed(true, false).unwrap_err();
         assert!(error.contains("allowMcpYoloProfiles"));
         assert!(error.contains("设置"));
+    }
+
+    /// `Database::new_in_memory` 是 core 内部的 `#[cfg(test)]`，下游 crate 用不了，
+    /// 与本模块其他测试一致走 `new_fallback`（内存库）。
+    fn make_task_binding_service() -> Arc<cc_panes_core::services::TaskBindingService> {
+        let db =
+            Arc::new(cc_panes_core::repository::Database::new_fallback().expect("fallback db"));
+        Arc::new(cc_panes_core::services::TaskBindingService::new(Arc::new(
+            cc_panes_core::repository::TaskBindingRepository::new(db),
+        )))
+    }
+
+    #[test]
+    fn mcp_archive_workspace_round_trips_and_protects_default() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let workspace_service = WorkspaceService::new(dir.path().join("workspaces"));
+        let bindings = make_task_binding_service();
+        workspace_service
+            .create_workspace("ws-a", None)
+            .expect("create workspace");
+
+        let value = set_workspace_archived_impl(&workspace_service, &bindings, "ws-a", true)
+            .expect("archive");
+        assert_eq!(value["success"], true);
+        assert!(value["archivedAt"].is_string());
+        // 无在途派工时不该冒出 warning 字段
+        assert!(value.get("warning").is_none());
+
+        let value = set_workspace_archived_impl(&workspace_service, &bindings, "ws-a", false)
+            .expect("restore");
+        assert!(value["archivedAt"].is_null());
+
+        // 空名字要在进 service 之前就被拦下
+        let error = set_workspace_archived_impl(&workspace_service, &bindings, "   ", true)
+            .expect_err("blank name must be rejected");
+        assert!(error.contains("workspaceName"));
+
+        // 默认工作空间不可归档，错误文案要带可识别的错误码
+        workspace_service
+            .ensure_default_workspace()
+            .expect("ensure default");
+        let error = set_workspace_archived_impl(&workspace_service, &bindings, "default", true)
+            .expect_err("default workspace must be protected");
+        assert!(error.contains("DEFAULT_WORKSPACE_PROTECTED"));
+    }
+
+    #[test]
+    fn mcp_archive_project_round_trips_and_hides_from_get_workspace() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let workspace_service = WorkspaceService::new(dir.path().join("workspaces"));
+        let project_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        workspace_service
+            .create_workspace("ws-a", None)
+            .expect("create workspace");
+        let project = workspace_service
+            .add_project("ws-a", &project_dir.to_string_lossy())
+            .expect("add project");
+
+        let value =
+            set_workspace_project_archived_impl(&workspace_service, "ws-a", &project.id, true)
+                .expect("archive project");
+        assert_eq!(value["success"], true);
+        assert!(value["archivedAt"].is_string());
+
+        // 归档只打标记，条目本身必须还在 workspace.json 里（否则就不是逻辑删除了）
+        let ws = workspace_service
+            .get_workspace("ws-a")
+            .expect("get workspace");
+        assert_eq!(ws.projects.len(), 1);
+        assert!(ws.projects[0].archived_at.is_some());
+
+        set_workspace_project_archived_impl(&workspace_service, "ws-a", &project.id, false)
+            .expect("restore project");
+        let ws = workspace_service
+            .get_workspace("ws-a")
+            .expect("get workspace");
+        assert!(ws.projects[0].archived_at.is_none());
+
+        let error =
+            set_workspace_project_archived_impl(&workspace_service, "ws-a", "missing-id", true)
+                .expect_err("unknown project id must be rejected");
+        assert!(error.contains("missing-id"));
+    }
+
+    #[test]
+    fn mcp_update_workspace_path_sets_and_clears() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let workspace_service = WorkspaceService::new(dir.path().join("workspaces"));
+        workspace_service
+            .create_workspace("ws-a", None)
+            .expect("create workspace");
+
+        let value = update_workspace_path_impl(&workspace_service, "ws-a", Some(r"D:\repos\app"))
+            .expect("set path");
+        assert_eq!(value["path"], r"D:\repos\app");
+
+        // 空白串按清空处理，不能把根目录设成一个空路径
+        let value = update_workspace_path_impl(&workspace_service, "ws-a", Some("   "))
+            .expect("blank path");
+        assert!(value["path"].is_null());
+
+        update_workspace_path_impl(&workspace_service, "ws-a", Some("/data/root")).expect("set");
+        let value = update_workspace_path_impl(&workspace_service, "ws-a", None).expect("clear");
+        assert!(value["path"].is_null());
+    }
+
+    /// 归档的工作空间仍然持有 launch profile 绑定，删除守卫不得因此漏判。
+    /// 这是"过滤只能落在消费点、不能落进 list_workspaces"那条不变式的端到端体现。
+    #[test]
+    fn archived_workspace_still_blocks_launch_profile_deletion() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let profile_service = LaunchProfileService::new(dir.path().join("launch-profiles.json"));
+        let workspace_service = WorkspaceService::new(dir.path().join("workspaces"));
+        let bindings = make_task_binding_service();
+        workspace_service
+            .create_workspace("ws-a", None)
+            .expect("create workspace");
+
+        let profile = profile_service
+            .create_profile(LaunchProfileDraft {
+                name: Some("Claude".into()),
+                alias: None,
+                description: None,
+                provider_id: None,
+                model_id: None,
+                adapter_options: HashMap::new(),
+                target_tools: vec!["claude".into()],
+                target_runtime: Some("local".into()),
+                yolo_mode: false,
+                mcp_policy: Default::default(),
+                skill_policy: Default::default(),
+                is_default: false,
+            })
+            .expect("create profile");
+
+        bind_workspace_launch_profile_impl(
+            &profile_service,
+            &workspace_service,
+            true,
+            McpBindWorkspaceLaunchProfileParams {
+                workspace_name: "ws-a".into(),
+                profile_id: Some(profile.id.clone()),
+            },
+        )
+        .expect("bind profile");
+
+        set_workspace_archived_impl(&workspace_service, &bindings, "ws-a", true).expect("archive");
+
+        let error = delete_launch_profile_impl(&profile_service, &workspace_service, &profile.id)
+            .expect_err("binding held by an archived workspace must still block deletion");
+        assert!(error.contains("ws-a"));
     }
 
     #[test]
@@ -13749,6 +16988,22 @@ mod tests {
             assert!(!required
                 .iter()
                 .any(|field| field.as_str() == Some("metadata")));
+        }
+    }
+
+    #[test]
+    fn test_trigger_notification_schema_exposes_input_fields_as_optional() {
+        let schema = serde_json::to_value(schemars::schema_for!(McpTriggerNotificationParams))
+            .expect("serialize schema");
+        let props = schema["properties"].as_object().expect("schema properties");
+        for field in ["sessionId", "requiresInput", "inputPlaceholder"] {
+            assert!(props.contains_key(field), "missing property {field}");
+            if let Some(required) = schema["required"].as_array() {
+                assert!(
+                    !required.iter().any(|f| f.as_str() == Some(field)),
+                    "{field} must stay optional"
+                );
+            }
         }
     }
 
@@ -14117,6 +17372,7 @@ mod tests {
                 Some("cc-book"),
                 Some(r"D:\04_workspace_rust\cc-book"),
                 Some(r"D:\04_workspace_rust\cc-book"),
+                None,
                 None,
                 None,
                 None,

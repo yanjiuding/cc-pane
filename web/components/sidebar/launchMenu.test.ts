@@ -3,6 +3,7 @@ import {
   buildSidebarCliLaunchItems,
   buildSidebarLaunchActions,
   filterSidebarFavoriteLaunchActions,
+  getAvailableSidebarCliToolIds,
   getDefaultSidebarFavoriteLaunchActionIds,
   groupSidebarCliLaunchItems,
   normalizeSidebarFavoriteLaunchActionIds,
@@ -14,7 +15,7 @@ function fakeT(key: string, options?: { defaultValue?: string }): string {
   return options?.defaultValue ?? key;
 }
 
-const CLI_TOOLS = ["claude", "codex", "gemini", "kimi", "glm", "opencode", "cursor", "grok"];
+const CLI_TOOLS = ["claude", "codex", "pi", "omp", "gemini", "kimi", "glm", "opencode", "cursor", "grok"];
 
 describe("getDefaultSidebarFavoriteLaunchActionIds", () => {
   it("returns the terminal + claude + codex defaults", () => {
@@ -61,6 +62,28 @@ describe("normalizeSidebarFavoriteLaunchActionIds", () => {
   });
 });
 
+describe("getAvailableSidebarCliToolIds", () => {
+  it("keeps the menu unfiltered until detection completes", () => {
+    expect(getAvailableSidebarCliToolIds(undefined)).toBeUndefined();
+  });
+
+  it("includes installed tools and non-empty launcher overrides only", () => {
+    const ids = getAvailableSidebarCliToolIds(
+      [
+        { id: "claude", installed: true },
+        { id: "codex", installed: false },
+        { id: "gemini", installed: false },
+      ],
+      {
+        codex: { command: "  C:/tools/codex.exe " },
+        gemini: { command: "   " },
+      },
+    );
+
+    expect([...ids!]).toEqual(["claude", "codex"]);
+  });
+});
+
 describe("buildSidebarLaunchActions", () => {
   it("builds base terminal + per-CLI default/local actions without WSL/SSH", () => {
     const actions = buildSidebarLaunchActions(fakeT, false, false);
@@ -93,14 +116,18 @@ describe("buildSidebarLaunchActions", () => {
     const ids = buildSidebarLaunchActions(fakeT, false, true).map((a) => a.id);
     expect(ids).toContain("terminal-ssh");
     for (const tool of CLI_TOOLS) {
-      expect(ids).toContain(`${tool}-ssh`);
+      if (tool === "pi" || tool === "omp") {
+        expect(ids).not.toContain(`${tool}-ssh`);
+      } else {
+        expect(ids).toContain(`${tool}-ssh`);
+      }
     }
   });
 
   it("includes both WSL and SSH variants when both enabled", () => {
     const actions = buildSidebarLaunchActions(fakeT, true, true);
-    // 3 terminal (default/local/wsl/ssh = 4) + 4 per cli tool
-    expect(actions).toHaveLength(4 + CLI_TOOLS.length * 4);
+    // The Pi family is intentionally local/WSL only in this release.
+    expect(actions).toHaveLength(4 + (CLI_TOOLS.length - 2) * 4 + 2 * 3);
   });
 
   it("tags terminal actions kind=terminal and cli actions kind=cli with cliTool", () => {
@@ -117,6 +144,18 @@ describe("buildSidebarLaunchActions", () => {
     const actions = buildSidebarLaunchActions(fakeT, false);
     expect(actions.find((a) => a.id === "claude-default")?.environment).toBeUndefined();
     expect(actions.find((a) => a.id === "claude-local")?.environment).toBe("local");
+  });
+
+  it("filters CLI actions by detected availability while retaining terminal actions", () => {
+    const actions = buildSidebarLaunchActions(fakeT, true, true, new Set(["claude", "opencode"]));
+    const ids = actions.map((action) => action.id);
+
+    expect(ids).toContain("terminal-default");
+    expect(ids).toContain("terminal-wsl");
+    expect(ids).toContain("claude-default");
+    expect(ids).toContain("opencode-ssh");
+    expect(ids).not.toContain("codex-default");
+    expect(ids).not.toContain("gemini-wsl");
   });
 });
 

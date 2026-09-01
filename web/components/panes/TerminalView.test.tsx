@@ -4,13 +4,18 @@ import userEvent from "@testing-library/user-event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  TERMINAL_FONT_SIZE_DEFAULT,
   TERMINAL_LAYOUT_CHANGED_EVENT,
   usePanesStore,
   useSettingsStore,
   useTerminalStatusStore,
+  useTerminalPathLinkStore,
+  useThemeStore,
   useWallpaperStore,
 } from "@/stores";
+import { useTabViewStateStore } from "@/stores/useTabViewStateStore";
 import { historyService, sessionRestoreService, terminalService } from "@/services";
+import { getRecoverySnapshot as getRecoverySnapshotFn } from "@/services/terminalRecovery";
 import { createTerminalRendererController } from "./terminalRendererController";
 import { createTerminalLayoutScheduler } from "./terminalLayoutScheduler";
 import { TERMINAL_FIT_ALL_EVENT } from "./terminalFitEvents";
@@ -40,6 +45,11 @@ const MockXterm = vi.hoisted(() => class MockXterm {
     },
   };
   unicode = { activeVersion: "6" };
+  modes = { mouseTrackingMode: "none" as "none" | "x10" | "vt200" | "drag" | "any" };
+  customWheelEventHandler: ((event: WheelEvent) => boolean) | null = null;
+  attachCustomWheelEventHandler = (handler: (event: WheelEvent) => boolean) => {
+    this.customWheelEventHandler = handler;
+  };
   parser = {
     registerCsiHandler: vi.fn(() => ({ dispose: vi.fn() })),
     registerOscHandler: vi.fn((
@@ -52,6 +62,8 @@ const MockXterm = vi.hoisted(() => class MockXterm {
   writeEvents: string[] = [];
   dataHandler: ((data: string) => void) | null = null;
   keyEventHandler: ((event: KeyboardEvent) => boolean) | null = null;
+  linkProvider: unknown = null;
+  linkProviderDisposable = { dispose: vi.fn() };
   disposed = false;
 
   constructor(options: Record<string, unknown>) {
@@ -84,6 +96,11 @@ const MockXterm = vi.hoisted(() => class MockXterm {
     return { dispose: vi.fn() };
   }
 
+  registerLinkProvider = vi.fn((provider: unknown) => {
+    this.linkProvider = provider;
+    return this.linkProviderDisposable;
+  });
+
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
     this.keyEventHandler = handler;
   }
@@ -95,6 +112,13 @@ const MockXterm = vi.hoisted(() => class MockXterm {
   clearSelection = vi.fn();
   selectAll = vi.fn();
   clear = vi.fn();
+
+  reset() {
+    // 语义忠实：reset 丢弃现有画面（含 scrollback），resync 快照重建靠它
+    this.writtenData = [];
+    this.writtenLines = [];
+    this.writeEvents.push("<reset>");
+  }
 
   dispose() {
     this.disposed = true;
@@ -210,6 +234,13 @@ vi.mock("@/services/terminalService", () => ({
   },
 }));
 
+// 恢复读路径单入口（M3b-3）：TerminalView 与 terminalSessionBinding 都直连
+// 该模块（不经桶文件），必须 mock 直接模块而非桶（既往教训：mock 桶会被绕过）。
+vi.mock("@/services/terminalRecovery", () => ({
+  getRecoverySnapshot: vi.fn().mockResolvedValue(null),
+  _resetRecoveryCapabilityForTest: vi.fn(),
+}));
+
 vi.mock("@/services/historyService", () => ({
   historyService: {
     startLaunchHistoryBackfill: vi.fn().mockResolvedValue(undefined),
@@ -220,6 +251,14 @@ vi.mock("@/services/sessionRestoreService", () => ({
   sessionRestoreService: {
     loadOutput: vi.fn().mockResolvedValue([]),
     clearOutput: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+
+vi.mock("@/services/terminalPathLinkService", () => ({
+  terminalPathLinkService: {
+    resolve: vi.fn(),
+    runDesktopAction: vi.fn(),
+    openExternalUrl: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -236,9 +275,10 @@ const registerOutput = vi.mocked(terminalService.registerOutput);
 const registerExit = vi.mocked(terminalService.registerExit);
 const resize = vi.mocked(terminalService.resize);
 const writeToSession = vi.mocked(terminalService.write);
-const getReplaySnapshot = vi.mocked(terminalService.getReplaySnapshot);
+const getRecoverySnapshot = vi.mocked(getRecoverySnapshotFn);
 const startLaunchHistoryBackfill = vi.mocked(historyService.startLaunchHistoryBackfill);
 const loadOutput = vi.mocked(sessionRestoreService.loadOutput);
+const clearOutput = vi.mocked(sessionRestoreService.clearOutput);
 const killSession = vi.mocked(terminalService.killSession);
 
 function deferred<T>() {
@@ -255,7 +295,7 @@ function renderTerminalView(props?: Partial<React.ComponentProps<typeof Terminal
       sessionId={null}
       launchId="reserved-launch"
       projectPath="/tmp/proj"
-      isActive
+      visibilityOwnerId="tab-1"
       paneId="pane-1"
       tabId="tab-1"
       onSessionCreated={vi.fn()}
@@ -284,6 +324,9 @@ describe("TerminalView", () => {
     useSettingsStore.setState({ settings: undefined } as never);
     useTerminalStatusStore.setState({ statusMap: new Map() } as never);
     useWallpaperStore.setState({ resolved: null, assetUrl: null });
+    // 可见性单源：默认把 scaffold 的 owner 置为前台焦点视图
+    useTabViewStateStore.setState({ views: {}, aggregate: {} });
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "active");
   });
 
   afterEach(() => {
@@ -317,7 +360,88 @@ describe("TerminalView", () => {
     expect(registerOutput).toHaveBeenCalledWith("new-session-1", expect.any(Function));
     expect(registerExit).toHaveBeenCalledWith("new-session-1", expect.any(Function));
     // 新建会话不回放快照
-    expect(getReplaySnapshot).not.toHaveBeenCalled();
+    expect(getRecoverySnapshot).not.toHaveBeenCalled();
+  });
+
+  it("activates Unicode 11 before configuring the renderer", async () => {
+    let unicodeVersionAtRendererCreation: string | null = null;
+    vi.mocked(createTerminalRendererController).mockImplementationOnce(({ term }) => {
+      unicodeVersionAtRendererCreation = term.unicode.activeVersion;
+      return {
+        configure: vi.fn(),
+        dispose: vi.fn(),
+        getActiveRenderer: vi.fn(() => "dom"),
+        clearTextureAtlas: vi.fn(),
+        repaint: vi.fn(),
+        suspendWebgl: vi.fn(),
+        resumeWebgl: vi.fn(),
+        recreateWebgl: vi.fn(),
+        getDiagnostics: vi.fn(),
+      } as never;
+    });
+
+    renderTerminalView();
+    const term = await lastTerm();
+
+    await waitFor(() => expect(createTerminalRendererController).toHaveBeenCalled());
+    expect(term.unicode.activeVersion).toBe("11");
+    expect(unicodeVersionAtRendererCreation).toBe("11");
+  });
+
+  it("registers one local path provider and disposes it on unmount", async () => {
+    const view = renderTerminalView();
+    const term = await lastTerm();
+
+    expect(term.registerLinkProvider).toHaveBeenCalledTimes(1);
+    view.unmount();
+    expect(term.linkProviderDisposable.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not register a local path provider for SSH terminals", async () => {
+    renderTerminalView({ ssh: { host: "example.com", username: "dev" } as never });
+    const term = await lastTerm();
+
+    expect(term.registerLinkProvider).not.toHaveBeenCalled();
+  });
+
+  it("routes OSC 8 file links through the current live session", async () => {
+    const open = vi.spyOn(useTerminalPathLinkStore.getState(), "open").mockResolvedValue();
+    renderTerminalView({ sessionId: "existing-1" });
+    const term = await lastTerm();
+    await waitFor(() => expect(registerOutput).toHaveBeenCalledWith("existing-1", expect.any(Function)));
+
+    const linkHandler = term.options.linkHandler as {
+      activate: (event: MouseEvent, uri: string) => void;
+    };
+    linkHandler.activate({} as MouseEvent, "file:///tmp/proj/src/App.tsx:12:8");
+
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/tmp/proj/src/App.tsx", line: 12, column: 8 }),
+      "existing-1",
+    );
+  });
+
+  it("applies the terminal path link setting without recreating xterm", async () => {
+    useSettingsStore.setState({
+      settings: { terminal: { pathLinksEnabled: false } },
+    } as never);
+    const open = vi.spyOn(useTerminalPathLinkStore.getState(), "open").mockResolvedValue();
+    renderTerminalView({ sessionId: "existing-1" });
+    const term = await lastTerm();
+    const linkHandler = term.options.linkHandler as {
+      activate: (event: MouseEvent, uri: string) => void;
+    };
+
+    linkHandler.activate({} as MouseEvent, "file:///tmp/proj/src/App.tsx");
+    expect(open).not.toHaveBeenCalled();
+
+    useSettingsStore.setState({
+      settings: { terminal: { pathLinksEnabled: true } },
+    } as never);
+    linkHandler.activate({} as MouseEvent, "file:///tmp/proj/src/App.tsx");
+
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(MockXterm.instances).toHaveLength(1);
   });
 
   it("backfills launch history for CLI sessions without a resume id", async () => {
@@ -373,27 +497,92 @@ describe("TerminalView", () => {
 
   it("attaches to an existing session instead of creating one", async () => {
     const onSessionCreated = vi.fn();
-    getReplaySnapshot.mockResolvedValue({
-      lines: ["replayed"],
-      cursorRow: 0,
-      alternateActive: false,
-    } as never);
+    getRecoverySnapshot.mockResolvedValue({
+      checkpoint: null,
+      delta: "replayed",
+      bufferMode: "normal",
+      endSeq: 0,
+      checkpointEpoch: 0,
+    });
     renderTerminalView({ sessionId: "existing-1", onSessionCreated });
 
     await waitFor(() => expect(registerOutput).toHaveBeenCalledWith("existing-1", expect.any(Function)));
     expect(createSession).not.toHaveBeenCalled();
-    expect(getReplaySnapshot).toHaveBeenCalledWith("existing-1");
+    expect(getRecoverySnapshot).toHaveBeenCalledWith("existing-1");
     // attach 路径要对齐后端 PTY 尺寸，且不再回报 onSessionCreated
     expect(resize).toHaveBeenCalledWith({ sessionId: "existing-1", cols: 80, rows: 24 });
     expect(onSessionCreated).not.toHaveBeenCalled();
   });
 
+  it("removes serialized Codex composer backgrounds without requiring a wallpaper", async () => {
+    getRecoverySnapshot.mockResolvedValue({
+      checkpoint: {
+        checkpointEpoch: 1,
+        anchorSeq: 0,
+        snapshotAnsi: "\x1b[7;48;2;41;41;41mcomposer",
+        bufferMode: "normal",
+        cols: 80,
+        rows: 24,
+        checkpointedAtMs: 0,
+      },
+      delta: "",
+      bufferMode: "normal",
+      endSeq: 0,
+      checkpointEpoch: 1,
+    });
+    renderTerminalView({ sessionId: "existing-1", cliTool: "codex" });
+    const term = await lastTerm();
+
+    await waitFor(() => expect(term.writtenData).toContain("\x1b[49mcomposer"));
+    expect(term.writtenData).not.toContain("\x1b[7;48;2;41;41;41mcomposer");
+  });
+
+  it("removes Grok's fullscreen background through the shared CLI surface", async () => {
+    renderTerminalView({ cliTool: "grok" });
+    const term = await lastTerm();
+    await waitFor(() => expect(registerOutput).toHaveBeenCalledWith(
+      "new-session-1",
+      expect.any(Function),
+    ));
+    const outputHandler = registerOutput.mock.calls.find(
+      ([sessionId]) => sessionId === "new-session-1",
+    )?.[1] as ((data: string) => Promise<void>) | undefined;
+
+    await act(async () => {
+      await outputHandler?.("\x1b[48;2;20;20;20mGrok Build");
+    });
+
+    expect(term.writtenData).toContain("\x1b[49mGrok Build");
+    expect(term.writtenData).not.toContain("\x1b[48;2;20;20;20mGrok Build");
+  });
+
+  it("keeps ANSI backgrounds intact for plain shell sessions", async () => {
+    renderTerminalView({ cliTool: "none" });
+    const term = await lastTerm();
+    await waitFor(() => expect(registerOutput).toHaveBeenCalledWith(
+      "new-session-1",
+      expect.any(Function),
+    ));
+    const outputHandler = registerOutput.mock.calls.find(
+      ([sessionId]) => sessionId === "new-session-1",
+    )?.[1] as ((data: string) => Promise<void>) | undefined;
+
+    await act(async () => {
+      await outputHandler?.("\x1b[48;2;20;20;20mvim");
+    });
+
+    expect(term.writtenData).toContain("\x1b[48;2;20;20;20mvim");
+  });
+
   it("mirror attach and fit never resize the shared PTY", async () => {
+    useTabViewStateStore.getState().reportView("tab-mirror", "mirror", "visible");
     renderTerminalView({
       sessionId: "shared-session",
       paneId: undefined,
       tabId: undefined,
       drivesBackendPty: false,
+      visibilityOwnerId: "tab-mirror",
+      viewRole: "mirror",
     });
 
     await waitFor(() =>
@@ -403,6 +592,109 @@ describe("TerminalView", () => {
     const schedulerCalls = vi.mocked(createTerminalLayoutScheduler).mock.calls;
     const schedulerOptions = schedulerCalls[schedulerCalls.length - 1]?.[0];
     expect(schedulerOptions?.canResizeBackend?.()).toBe(false);
+    expect(schedulerOptions?.isActive?.()).toBe(true);
+  });
+
+  it("allows an explicit read-only Canvas mirror to own shared PTY geometry", async () => {
+    useTabViewStateStore.getState().reportView("tab-canvas", "mirror", "visible");
+    renderTerminalView({
+      sessionId: "canvas-session",
+      paneId: undefined,
+      tabId: undefined,
+      drivesBackendPty: false,
+      resizeBackendPty: true,
+      readOnly: true,
+      visibilityOwnerId: "tab-canvas",
+      viewRole: "mirror",
+    });
+
+    await waitFor(() =>
+      expect(registerOutput).toHaveBeenCalledWith("canvas-session", expect.any(Function)),
+    );
+    expect(resize).toHaveBeenCalledWith({
+      sessionId: "canvas-session",
+      cols: 80,
+      rows: 24,
+    });
+    const schedulerCalls = vi.mocked(createTerminalLayoutScheduler).mock.calls;
+    const schedulerOptions = schedulerCalls[schedulerCalls.length - 1]?.[0];
+    expect(schedulerOptions?.canResizeBackend?.()).toBe(true);
+  });
+
+  it("forces a Canvas mirror fit when its post-commit surface key changes", async () => {
+    useTabViewStateStore.getState().reportView("tab-canvas-fit", "mirror", "hidden");
+    const view = renderTerminalView({
+      sessionId: "canvas-fit-session",
+      paneId: undefined,
+      tabId: undefined,
+      layoutActive: false,
+      layoutFitKey: "node:panel:320:220",
+      drivesBackendPty: false,
+      resizeBackendPty: true,
+      readOnly: true,
+      visibilityOwnerId: "tab-canvas-fit",
+      viewRole: "mirror",
+    });
+
+    await waitFor(() =>
+      expect(registerOutput).toHaveBeenCalledWith("canvas-fit-session", expect.any(Function)),
+    );
+    const schedulerResults = vi.mocked(createTerminalLayoutScheduler).mock.results;
+    const scheduler = schedulerResults[schedulerResults.length - 1]?.value as {
+      schedule: ReturnType<typeof vi.fn>;
+    };
+    scheduler.schedule.mockClear();
+
+    act(() => {
+      useTabViewStateStore.getState().reportView("tab-canvas-fit", "mirror", "visible");
+      view.rerender(
+        <TerminalView
+          sessionId="canvas-fit-session"
+          projectPath="/tmp/proj"
+          layoutActive
+          layoutFitKey="node:canvas:640:420"
+          drivesBackendPty={false}
+          resizeBackendPty
+          readOnly
+          visibilityOwnerId="tab-canvas-fit"
+          viewRole="mirror"
+          onSessionCreated={vi.fn()}
+        />,
+      );
+    });
+
+    await waitFor(() => expect(scheduler.schedule).toHaveBeenCalledWith("active.refit", {
+      focusIfSafe: false,
+      allowInactive: true,
+      force: true,
+    }));
+  });
+
+  it("forwards keyboard input from an interactive Canvas mirror to its shared PTY", async () => {
+    useTabViewStateStore.getState().reportView("tab-canvas-input", "mirror", "visible");
+    renderTerminalView({
+      sessionId: "canvas-input-session",
+      paneId: undefined,
+      tabId: undefined,
+      drivesBackendPty: false,
+      resizeBackendPty: true,
+      readOnly: false,
+      visibilityOwnerId: "tab-canvas-input",
+      viewRole: "mirror",
+    });
+
+    await waitFor(() =>
+      expect(registerOutput).toHaveBeenCalledWith("canvas-input-session", expect.any(Function)),
+    );
+    const term = await lastTerm();
+
+    act(() => term.dataHandler?.("canvas input\r"));
+
+    expect(writeToSession).toHaveBeenCalledWith(
+      "canvas-input-session",
+      "canvas input\r",
+      expect.objectContaining({ traceId: expect.any(Number) }),
+    );
   });
 
   it("standalone primary views still resize the backend PTY", async () => {
@@ -426,10 +718,9 @@ describe("TerminalView", () => {
   });
 
   it("layout resize lets a visible terminal in an unfocused pane fit", async () => {
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "visible");
     renderTerminalView({
       sessionId: "inactive-pane-session",
-      isActive: false,
-      isVisible: true,
       layoutActive: true,
     });
     await waitFor(() => expect(registerOutput).toHaveBeenCalled());
@@ -453,6 +744,7 @@ describe("TerminalView", () => {
 
   it("defers PTY creation for a hidden layout and reports the restore state", async () => {
     const onRestoreLaunchState = vi.fn();
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "hidden");
     renderTerminalView({ layoutActive: false, restoring: true, onRestoreLaunchState });
 
     await waitFor(() => expect(onRestoreLaunchState).toHaveBeenCalledWith("queued"));
@@ -465,8 +757,6 @@ describe("TerminalView", () => {
       sessionId: null,
       launchId: "previous-launch",
       projectPath: "/tmp/proj",
-      isActive: false,
-      isVisible: false,
       layoutActive: false,
       restoring: true,
       savedSessionId: "expired-session",
@@ -496,6 +786,20 @@ describe("TerminalView", () => {
     );
     expect(onSessionCreated).toHaveBeenCalledWith("background-session");
     expect(createSession).not.toHaveBeenCalled();
+    expect(resize).toHaveBeenCalledWith({
+      sessionId: "background-session",
+      cols: 80,
+      rows: 24,
+    });
+
+    const schedulerResults = vi.mocked(createTerminalLayoutScheduler).mock.results;
+    const scheduler = schedulerResults[schedulerResults.length - 1]?.value as {
+      flush: ReturnType<typeof vi.fn>;
+    };
+    expect(scheduler.flush).toHaveBeenCalledWith("session.deferred-restore.attach.fit", {
+      force: true,
+      allowInactive: true,
+    });
   });
 
   it("creates a skipped background restore without waiting for a renderable tab", async () => {
@@ -504,8 +808,6 @@ describe("TerminalView", () => {
       sessionId: null,
       launchId: "previous-launch",
       projectPath: "/tmp/proj",
-      isActive: false,
-      isVisible: false,
       layoutActive: false,
       restoring: true,
       savedSessionId: "expired-session",
@@ -537,8 +839,6 @@ describe("TerminalView", () => {
         sessionId: null,
         launchId: "previous-launch",
         projectPath: "/tmp/proj",
-        isActive: false,
-        isVisible: false,
         layoutActive: false,
         restoring: true,
         savedSessionId: "expired-session",
@@ -572,6 +872,28 @@ describe("TerminalView", () => {
     expect(loadOutput).toHaveBeenCalledWith("saved-1");
     expect(term.writtenLines).toContain("old line 1");
     expect(term.writtenLines).toContain("old line 2");
+  });
+
+  // 终态失败必须清冷重放缓存：不清的话 savedSessionId 与 .output 都留着，
+  // 下次重启原样重放同一份旧画面，可无限循环（docs/86 B2）。
+  it("clears persisted output when a restore launch terminally fails", async () => {
+    createSession.mockRejectedValue(new Error("spawn failed") as never);
+
+    renderTerminalView({ restoring: true, savedSessionId: "saved-fail" });
+
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    await waitFor(() => expect(clearOutput).toHaveBeenCalledWith("saved-fail"));
+  });
+
+  it("keeps persisted output when the restore launch is merely cancelled", async () => {
+    const canCreateTerminalSession = vi.fn().mockReturnValue(false);
+    usePanesStore.setState({ canCreateTerminalSession } as never);
+
+    renderTerminalView({ restoring: true, savedSessionId: "saved-cancel" });
+
+    await waitFor(() => expect(canCreateTerminalSession).toHaveBeenCalled());
+    expect(createSession).not.toHaveBeenCalled();
+    expect(clearOutput).not.toHaveBeenCalled();
   });
 
   it("kills an in-flight duplicate restore PTY when the leaf is adopted before create returns", async () => {
@@ -619,7 +941,6 @@ describe("TerminalView", () => {
         sessionId={null}
         launchId="previous-launch"
         projectPath="/tmp/proj"
-        isActive
         layoutActive
         paneId="pane-1"
         tabId="tab-1"
@@ -683,6 +1004,28 @@ describe("TerminalView", () => {
     expect(guard?.clearNativeEditState).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["isComposing", { isComposing: true }],
+    ["legacy IME keyCode", { keyCode: 229 }],
+  ] as const)("%s keydown is not handled by xterm", async (_label, options) => {
+    renderTerminalView();
+    const term = await lastTerm();
+    const event = new KeyboardEvent("keydown", {
+      key: "b",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    if ("isComposing" in options) {
+      Object.defineProperty(event, "isComposing", { configurable: true, value: options.isComposing });
+    }
+    if ("keyCode" in options) {
+      Object.defineProperty(event, "keyCode", { configurable: true, value: options.keyCode });
+    }
+
+    expect(term.keyEventHandler?.(event)).toBe(false);
+  });
+
   it("drops input typed before the session exists", async () => {
     createSession.mockReturnValue(new Promise(() => {}) as never);
     renderTerminalView();
@@ -706,19 +1049,10 @@ describe("TerminalView", () => {
   });
 
   it("后台标签页的输出先积压，切回可见时一次性补齐且保序", async () => {
-    const element = (visible: boolean) => (
-      <TerminalView
-        sessionId={null}
-        launchId="reserved-launch"
-        projectPath="/tmp/proj"
-        isActive={visible}
-        isVisible={visible}
-        paneId="pane-1"
-        tabId="tab-1"
-        onSessionCreated={vi.fn()}
-      />
-    );
-    const view = render(element(false));
+    // 行为红线（store 驱动版）：可见性翻转不再走 props，翻 store 单视图即触发
+    // 边沿 flush——与生产完全同路。
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "hidden");
+    renderTerminalView();
     await waitFor(() => expect(registerOutput).toHaveBeenCalled());
     const term = await lastTerm();
     const outputHandler = registerOutput.mock.calls[0][1] as (data: string) => void;
@@ -730,10 +1064,46 @@ describe("TerminalView", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(term.writtenData).not.toContain("part-1");
 
-    view.rerender(element(true));
+    act(() => {
+      useTabViewStateStore.getState().reportView("tab-1", "primary", "active");
+    });
 
     // 切回后补齐，且顺序不变、零丢失。
     await waitFor(() => expect(term.writtenData).toContain("part-1 part-2"));
+  });
+
+  it("积压溢出后切回：走快照重建而非吐半截积压（不变式：丢弃只能整段）", async () => {
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "hidden");
+    getRecoverySnapshot.mockResolvedValue({
+      checkpoint: null,
+      delta: "SNAPSHOT-REBUILD",
+      bufferMode: "normal",
+      endSeq: 0,
+      checkpointEpoch: 0,
+    });
+    renderTerminalView();
+    await waitFor(() => expect(registerOutput).toHaveBeenCalled());
+    const term = await lastTerm();
+    const outputHandler = registerOutput.mock.calls[0][1] as (data: string) => void;
+
+    // 撑爆 512KB 隐藏积压：溢出即整体作废，后续 tail 也不该以「半截积压」形式落屏
+    const big = "x".repeat(300 * 1024);
+    act(() => outputHandler(big));
+    act(() => outputHandler(big));
+    act(() => outputHandler("tail-after-overflow"));
+
+    act(() => {
+      useTabViewStateStore.getState().reportView("tab-1", "primary", "active");
+    });
+
+    // 溢出恢复必须走统一快照重建：reset + 快照全量写入
+    await waitFor(() => expect(getRecoverySnapshot).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(term.writtenData.some((d) => d.includes("SNAPSHOT-REBUILD"))).toBe(true),
+    );
+    // 半截积压绝不落屏（快照之外看不到溢出期的任何原始字节）
+    expect(term.writtenData.some((d) => d.includes("tail-after-overflow"))).toBe(false);
+    expect(term.writtenData.some((d) => d.includes("xxxx"))).toBe(false);
   });
 
   it("announces process exit in the terminal and to the parent", async () => {
@@ -751,11 +1121,8 @@ describe("TerminalView", () => {
 
   it("后台会话退出时先补齐尾部输出，再显示退出提示", async () => {
     const onSessionExited = vi.fn();
-    renderTerminalView({
-      isActive: false,
-      isVisible: false,
-      onSessionExited,
-    });
+    useTabViewStateStore.getState().reportView("tab-1", "primary", "hidden");
+    renderTerminalView({ onSessionExited });
     await waitFor(() => {
       expect(registerOutput).toHaveBeenCalled();
       expect(registerExit).toHaveBeenCalled();
@@ -839,6 +1206,63 @@ describe("TerminalView", () => {
     expect(term.options.scrollback).toBe(5000);
   });
 
+  it("keeps pane-local wheel zoom while xterm is still initializing", async () => {
+    const fontLoad = deferred<FontFace[]>();
+    const originalFonts = Object.getOwnPropertyDescriptor(document, "fonts");
+    const load = vi.fn(() => fontLoad.promise);
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: { load, ready: Promise.resolve() } as unknown as FontFaceSet,
+    });
+
+    try {
+      const view = renderTerminalView();
+      await waitFor(() => expect(load).toHaveBeenCalled());
+      const host = view.container.querySelector<HTMLElement>(".cc-terminal-host");
+      expect(host).not.toBeNull();
+
+      fireEvent.wheel(host!, { ctrlKey: true, deltaY: -1 });
+      fontLoad.resolve([]);
+
+      const term = await lastTerm();
+      expect(term.options.fontSize).toBe(TERMINAL_FONT_SIZE_DEFAULT + 1);
+    } finally {
+      if (originalFonts) Object.defineProperty(document, "fonts", originalFonts);
+      else Reflect.deleteProperty(document, "fonts");
+    }
+  });
+
+  // 回归守卫（docs：滚轮→方向键的自造转换已删除）。
+  //
+  // xterm 6.0 自己就实现了 alternate-scroll，且比我们当初那段做得对：它按
+  // `!n.wheel`（应用未请求滚轮鼠标事件）门控，并按 DECCKM 决定发 `ESC O A`
+  // 还是 `ESC [ A`。我们那段无条件转、恒发 `ESC [ A`，还和 xterm 的监听挂在
+  // 同一个 element 上（`stopPropagation` 挡不住同元素监听器），于是应用每次
+  // 滚轮都收到重复输入——开了鼠标上报的 TUI（grok/opencode）收到「真实鼠标
+  // 事件 + 多余箭头」，没开的（codex/vim）收到「xterm 的箭头 + 我们的箭头」。
+  //
+  // 这条锁住「alt-buffer 下滚轮不再由我们写入任何东西」，防止日后有人再补回来。
+  it("never writes synthetic arrow keys on wheel in the alternate buffer", async () => {
+    renderTerminalView({ cliTool: "codex" });
+
+    const term = await lastTerm();
+    await waitFor(() => expect(term.element).not.toBeNull());
+    term.buffer.active.type = "alternate";
+    writeToSession.mockClear();
+
+    fireEvent.wheel(term.element!, { deltaY: 120 });
+    fireEvent.wheel(term.element!, { deltaY: -120 });
+
+    expect(writeToSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps terminal text readable on contrasting TUI backgrounds", async () => {
+    renderTerminalView();
+
+    const term = await lastTerm();
+    expect(term.options.minimumContrastRatio).toBe(4.5);
+  });
+
   it("applies scrollback changes to a live terminal at runtime (clamped)", async () => {
     renderTerminalView();
     const term = await lastTerm();
@@ -860,7 +1284,8 @@ describe("TerminalView", () => {
     await waitFor(() => expect(term.options.scrollback).toBe(100_000));
   });
 
-  it("swallows Codex background color queries after wallpaper transparency is enabled", async () => {
+  it("answers background queries while keeping managed CLI surfaces transparent", async () => {
+    useThemeStore.setState({ isDark: false });
     renderTerminalView({ cliTool: "codex" });
     const term = await lastTerm();
     await waitFor(() => expect(term.parser.registerOscHandler).toHaveBeenCalledTimes(3));
@@ -869,19 +1294,28 @@ describe("TerminalView", () => {
     )?.[1] as ((data: string) => boolean) | undefined;
     expect(backgroundHandler).toBeDefined();
 
-    act(() => {
-      useWallpaperStore.setState({
-        resolved: { terminalOpacity: 0.5 } as never,
-        assetUrl: "asset://wallpaper",
-      });
-    });
-    await waitFor(() => expect(registerOutput).toHaveBeenCalledWith(
-      "new-session-1",
-      expect.any(Function),
-    ));
     writeToSession.mockClear();
 
     expect(backgroundHandler?.("?")).toBe(true);
+    expect(writeToSession).toHaveBeenCalledWith(
+      "new-session-1",
+      "\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
+      { source: "system" },
+    );
+  });
+
+  it("blocks managed CLI attempts to replace the transparent background", async () => {
+    renderTerminalView({ cliTool: "grok" });
+    const term = await lastTerm();
+    await waitFor(() => expect(term.parser.registerOscHandler).toHaveBeenCalledTimes(3));
+    const backgroundHandler = term.parser.registerOscHandler.mock.calls.find(
+      ([ident]) => ident === 11,
+    )?.[1] as ((data: string) => boolean) | undefined;
+    expect(backgroundHandler).toBeDefined();
+
+    writeToSession.mockClear();
+
+    expect(backgroundHandler?.("#141414")).toBe(true);
     expect(writeToSession).not.toHaveBeenCalled();
   });
 
@@ -919,11 +1353,21 @@ describe("TerminalView", () => {
     const controllerResults = vi.mocked(createTerminalRendererController).mock.results;
     const controller = controllerResults[controllerResults.length - 1]
       .value as { clearTextureAtlas: ReturnType<typeof vi.fn> };
+    const schedulerResults = vi.mocked(createTerminalLayoutScheduler).mock.results;
+    const scheduler = schedulerResults[schedulerResults.length - 1]?.value as {
+      flush: ReturnType<typeof vi.fn>;
+    };
 
     resize.mockClear();
+    scheduler.flush.mockClear();
     fireEvent.contextMenu(host!);
     await user.click(await screen.findByRole("menuitem", { name: /刷新终端|Refresh Terminal/i }));
     expect(controller.clearTextureAtlas).toHaveBeenCalledWith("context-menu.refresh");
+    expect(scheduler.flush).toHaveBeenCalledWith("context-menu.refresh", {
+      force: true,
+      focusIfSafe: true,
+      allowInactive: true,
+    });
 
     // 渲染层重画救不了 buffer 级错乱（docs/73），必须同时向 CLI 抖一次 SIGWINCH：
     // 先缩一列，再抖回原宽度。
@@ -937,6 +1381,30 @@ describe("TerminalView", () => {
     fireEvent.contextMenu(host!);
     await user.click(await screen.findByRole("menuitem", { name: /复制会话 ID|Copy Session ID/i }));
     await waitFor(() => expect(vi.mocked(writeText)).toHaveBeenCalledWith("new-session-1"));
+  });
+
+  it("refresh returns the actual geometry when a resize lands during the SIGWINCH nudge", async () => {
+    const user = userEvent.setup();
+    const view = renderTerminalView();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    const term = await lastTerm();
+    const host = view.container.querySelector(".cc-terminal-host");
+    expect(host).not.toBeNull();
+
+    resize.mockClear();
+    fireEvent.contextMenu(host!);
+    await user.click(await screen.findByRole("menuitem", { name: /刷新终端|Refresh Terminal/i }));
+    await waitFor(() =>
+      expect(resize).toHaveBeenCalledWith({ sessionId: "new-session-1", cols: 79, rows: 24 }),
+    );
+
+    // Simulate a real host resize that happens during the 80ms redraw nudge.
+    term.cols = 79;
+    term.rows = 23;
+
+    await waitFor(() =>
+      expect(resize).toHaveBeenLastCalledWith({ sessionId: "new-session-1", cols: 79, rows: 23 }),
+    );
   });
 
   it("mirror panes never send the refresh SIGWINCH to the shared PTY", async () => {
@@ -982,6 +1450,7 @@ describe("TerminalView", () => {
     );
     expect(scheduler.flush).toHaveBeenCalledWith("context-menu.fit", {
       force: true,
+      forceBackendSync: true,
       focusIfSafe: true,
       allowInactive: true,
     });
@@ -993,6 +1462,7 @@ describe("TerminalView", () => {
     expect(fitAllListener).toHaveBeenCalledTimes(1);
     expect(scheduler.schedule).toHaveBeenCalledWith("context-menu.fit-all", {
       force: true,
+      forceBackendSync: true,
       allowInactive: true,
     });
     window.removeEventListener(TERMINAL_FIT_ALL_EVENT, fitAllListener);

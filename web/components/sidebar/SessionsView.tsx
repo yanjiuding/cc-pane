@@ -3,6 +3,8 @@ import { Terminal } from "lucide-react";
 import { useTerminalStatusStore, usePanesStore } from "@/stores";
 import { historyService, type LaunchRecord } from "@/services";
 import RecentLaunches from "@/components/sidebar/RecentLaunches";
+import { focusTab } from "@/hooks/useFocusTab";
+import { asTabId } from "@/types/ids";
 import { handleErrorSilent } from "@/utils";
 import { isBusyStatus } from "@/types";
 
@@ -72,16 +74,6 @@ export default function SessionsView({ onOpenTerminal }: SessionsViewProps) {
       }))
   );
 
-  function focusTab(tabId: string) {
-    const store = usePanesStore.getState();
-    const location = store.findTabAcrossLayouts(tabId);
-    if (!location) return;
-    if (location.layoutId !== store.currentLayoutId) {
-      store.switchLayout(location.layoutId);
-    }
-    store.setActivePane(location.panel.id);
-    store.selectTab(location.panel.id, location.tab.id);
-  }
 
   return (
     <div className="flex flex-col h-full">
@@ -107,7 +99,7 @@ export default function SessionsView({ onOpenTerminal }: SessionsViewProps) {
                 <button
                   key={s.tabId}
                   className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg transition-colors text-left hover:bg-[var(--app-hover)] text-[var(--app-text-secondary)]"
-                  onClick={() => focusTab(s.tabId)}
+                  onClick={() => focusTab(asTabId(s.tabId))}
                 >
                   <div className="relative shrink-0">
                     <Terminal className="w-3.5 h-3.5" />

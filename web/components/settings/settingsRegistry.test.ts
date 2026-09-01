@@ -1,19 +1,29 @@
 import { describe, expect, it } from "vitest";
 import {
+  getSettingsPanesForPage,
+  getVisibleSettingsPages,
   getVisibleSettingsPanes,
   SETTINGS_GROUPS,
+  SETTINGS_PAGES,
   SETTINGS_PANES,
 } from "./settingsRegistry";
 import { getSettingsCommandTargets } from "./settingsSearch";
 
 describe("settings registry", () => {
-  it("declares unique panes in known groups", () => {
+  it("declares independent setup and experimental settings pages across two groups", () => {
     const paneIds = SETTINGS_PANES.map((pane) => pane.id);
+    const pageIds = SETTINGS_PAGES.map((page) => page.id);
     const groupIds = new Set(SETTINGS_GROUPS.map((group) => group.id));
+    const assignedPaneIds = SETTINGS_PAGES.flatMap((page) => page.paneIds);
 
     expect(new Set(paneIds).size).toBe(paneIds.length);
-    expect(SETTINGS_PANES.every((pane) => groupIds.has(pane.group))).toBe(true);
+    expect(new Set(pageIds).size).toBe(pageIds.length);
+    expect(SETTINGS_PAGES.every((page) => groupIds.has(page.group))).toBe(true);
+    expect(new Set(assignedPaneIds)).toEqual(new Set(paneIds));
+    expect(assignedPaneIds).toHaveLength(paneIds.length);
     expect(SETTINGS_PANES.every((pane) => Array.isArray(pane.searchEntries))).toBe(true);
+    expect(SETTINGS_GROUPS.map((group) => group.id)).toEqual(["application", "services"]);
+    expect(pageIds).toEqual(["general", "terminal", "ai-tools", "system", "ccchan", "experimental", "usage-stats", "setup-guide", "about"]);
   });
 
   it("applies desktop and platform availability from the registry", () => {
@@ -27,14 +37,47 @@ describe("settings registry", () => {
     expect(macDesktop.map((pane) => pane.id)).not.toContain("screenshot");
   });
 
-  it("drives sidebar panes and command targets from the same visible registry", () => {
+  it("keeps visible pages and command targets backed by the same pane registry", () => {
     const visiblePanes = getVisibleSettingsPanes({ isMac: false, isTauri: true });
-    const sidebarPaneIds = visiblePanes.map((pane) => pane.id);
+    const visiblePages = getVisibleSettingsPages(visiblePanes);
+    const visiblePaneIds = visiblePanes.map((pane) => pane.id);
     const commandPaneIds = [...new Set(
       getSettingsCommandTargets(visiblePanes).map(({ pane }) => pane.id),
     )];
 
-    expect(commandPaneIds).toEqual(sidebarPaneIds);
+    expect(commandPaneIds).toEqual(visiblePaneIds);
+    expect(visiblePages).toHaveLength(9);
+    expect(visiblePages.every((page) =>
+      page.paneIds.some((paneId) => visiblePaneIds.includes(paneId))
+    )).toBe(true);
+  });
+
+  it("preserves the intended order inside consolidated pages", () => {
+    expect(getSettingsPanesForPage("general").map((pane) => pane.id)).toEqual([
+      "general",
+      "theme",
+      "theme-shape",
+      "wallpaper",
+      "modules",
+    ]);
+    expect(getSettingsPanesForPage("ai-tools").map((pane) => pane.id)).toEqual([
+      "provider",
+      "provider-credentials",
+      "cli-launchers",
+      "shared-mcp",
+      "skills",
+      "quick-commands",
+    ]);
+  });
+
+  it("keeps CC-chan as an independent service page", () => {
+    const ccchan = SETTINGS_PAGES.find((page) => page.id === "ccchan");
+
+    expect(ccchan).toMatchObject({
+      group: "services",
+      paneIds: ["ccchan"],
+    });
+    expect(SETTINGS_PANES.find((pane) => pane.id === "ccchan")?.page).toBe("ccchan");
   });
 
   it("registers the status bar system resource setting for search", () => {
@@ -47,12 +90,46 @@ describe("settings registry", () => {
     }));
   });
 
+  it("registers the terminal path link setting for search", () => {
+    const terminal = SETTINGS_PANES.find((pane) => pane.id === "terminal");
+
+    expect(terminal?.searchEntries).toContainEqual(expect.objectContaining({
+      id: "path-links",
+      targetSectionId: "terminal-path-links",
+    }));
+  });
+
+  it("registers the terminal task queue setting for search", () => {
+    const terminal = SETTINGS_PANES.find((pane) => pane.id === "terminal");
+
+    expect(terminal?.searchEntries).toContainEqual(expect.objectContaining({
+      id: "task-queue",
+      targetSectionId: "terminal-task-queue",
+    }));
+  });
+
+  it("registers independent color and shape search targets", () => {
+    const theme = SETTINGS_PANES.find((pane) => pane.id === "theme");
+    const shape = SETTINGS_PANES.find((pane) => pane.id === "theme-shape");
+
+    expect(theme?.searchEntries).toContainEqual(expect.objectContaining({
+      id: "color",
+      keywordsKey: "searchKeywords.theme",
+      targetSectionId: "theme-color",
+    }));
+    expect(shape?.searchEntries).toContainEqual(expect.objectContaining({
+      id: "shape",
+      keywordsKey: "searchKeywords.themeShape",
+      targetSectionId: "theme-shape",
+    }));
+  });
+
   it("registers the module pane and its placement search target", () => {
     const modules = SETTINGS_PANES.find((pane) => pane.id === "modules");
 
     expect(modules).toMatchObject({
       titleKey: "modules.title",
-      group: "appearance",
+      page: "general",
     });
     expect(modules?.searchEntries).toContainEqual(expect.objectContaining({
       id: "placement",
@@ -60,12 +137,27 @@ describe("settings registry", () => {
     }));
   });
 
+  it("places the setup guide between usage statistics and about", () => {
+    const usageStats = SETTINGS_PANES.find((pane) => pane.id === "usage-stats");
+
+    expect(usageStats).toMatchObject({
+      titleKey: "usageStats.title",
+      page: "usage-stats",
+    });
+    expect(usageStats?.searchEntries).toContainEqual(expect.objectContaining({
+      id: "usage-trends",
+      keywordsKey: "searchKeywords.usageStats",
+      targetSectionId: "usage-stats-root",
+    }));
+    expect(SETTINGS_PAGES.map((page) => page.id).slice(-3)).toEqual(["usage-stats", "setup-guide", "about"]);
+  });
+
   it("registers the setup guide and its searchable checklist target", () => {
     const setupGuide = SETTINGS_PANES.find((pane) => pane.id === "setup-guide");
 
     expect(setupGuide).toMatchObject({
       titleKey: "setupGuide.title",
-      group: "guide",
+      page: "setup-guide",
     });
     expect(setupGuide?.searchEntries).toContainEqual(expect.objectContaining({
       id: "workflow-checklist",
@@ -74,12 +166,12 @@ describe("settings registry", () => {
     }));
   });
 
-  it("registers quick commands as a wide system pane", () => {
+  it("registers quick commands as a wide AI tools pane", () => {
     const quickCommands = SETTINGS_PANES.find((pane) => pane.id === "quick-commands");
 
     expect(quickCommands).toMatchObject({
       titleKey: "quickCommands.title",
-      group: "system",
+      page: "ai-tools",
       layout: "wide",
     });
     expect(quickCommands?.searchEntries).toContainEqual(expect.objectContaining({

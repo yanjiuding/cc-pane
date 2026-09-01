@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { TERMINAL_LAYOUT_CHANGED_EVENT, usePanesStore } from "./usePanesStore";
 import { useFullscreenStore } from "./useFullscreenStore";
-import { createPanel, createTab } from "./paneTreeHelpers";
+import { useTabAttentionStore } from "./useTabAttentionStore";
+import { useTabViewStateStore } from "./useTabViewStateStore";
+import { createPanel,  } from "@/lib/paneTree";
+import { createTab } from "@/stores/usePanesStore";
 import { mockTauriInvoke, resetTauriInvoke } from "@/test/utils/mockTauriInvoke";
 import type { LayoutEntry, Panel, PaneNode, Tab, TerminalPaneLeaf, TerminalPaneSplit } from "@/types";
 
@@ -263,6 +266,35 @@ describe("usePanesStore layouts", () => {
     expect(usePanesStore.getState().currentLayoutId).toBe("layout-2");
   });
 
+  it("deleteLayout 清扫被删布局标签的 owner 键卫星态；同 id 星标镜像仍在时不误清", () => {
+    const doomed = makeTerminalTab("doomed-tab", "session-doomed");
+    const mirrored = makeTerminalTab("mirrored-tab", "session-mirrored");
+    const layout2 = makeLayout("layout-2", "布局 2", doomed);
+    panel(layout2.rootPane).tabs.push({ ...mirrored });
+    usePanesStore.setState((state) => {
+      state.layouts.push(layout2);
+      const starred = state.layouts.find((layout) => layout.kind === "starred");
+      panel(starred!.rootPane).tabs.push({ ...mirrored });
+    });
+    useTabViewStateStore.getState().reportView("doomed-tab", "primary", "hidden");
+    useTabViewStateStore.getState().reportView("mirrored-tab", "mirror", "visible");
+    useTabAttentionStore.getState().markAttention("doomed-tab", "error");
+    useTabAttentionStore.getState().markAttention("mirrored-tab", "error");
+
+    usePanesStore.getState().deleteLayout("layout-2");
+
+    const viewState = useTabViewStateStore.getState();
+    expect(viewState.aggregate["doomed-tab"]).toBeUndefined();
+    expect(viewState.getViewVisibility("doomed-tab", "primary")).toBeUndefined();
+    expect(viewState.aggregate["mirrored-tab"]).toBeDefined();
+    expect(useTabAttentionStore.getState().entries["doomed-tab"]).toBeUndefined();
+    expect(useTabAttentionStore.getState().entries["mirrored-tab"]).toBeDefined();
+
+    // 清掉本用例的残留，避免污染后续用例
+    useTabViewStateStore.getState().removeOwner("mirrored-tab");
+    useTabAttentionStore.getState().clearAttention("mirrored-tab");
+  });
+
   it("allPanels 只返回当前布局，allPanelsAcrossLayouts 返回全部布局", () => {
     const hidden = makeLayout("layout-hidden", "隐藏", makeTerminalTab("hidden-tab"));
     usePanesStore.setState((state) => {
@@ -471,7 +503,8 @@ describe("usePanesStore layouts", () => {
     const sessionId = await usePanesStore.getState().reconnectTab("ignored", "hidden-tab", leaf.id);
 
     const hiddenTab = panel(hiddenLayout().rootPane).tabs[0];
-    expect(hiddenTab.disconnected).toBe(false);
+    // 批5 绞杀：disconnected 单源在 leaf，tab 不再物化
+    expect((hiddenTab.terminalRootPane as TerminalPaneLeaf).disconnected).toBe(false);
     expect(hiddenTab.dirty).toBe(true);
     expect(hiddenTab.sessionId).toBe("session-reconnected");
     expect(sessionId).toBe("session-reconnected");
@@ -515,7 +548,7 @@ describe("usePanesStore layouts", () => {
 
     const result = usePanesStore.getState().closeTabBySessionId("session-starred");
 
-    expect(result).toEqual({ closed: 1, blockedByPinned: 0 });
+    expect(result).toEqual({ closed: 1 });
     const starred = usePanesStore.getState().layouts.find((layout) => layout.kind === "starred");
     expect(panel(starred!.rootPane).tabs.map((tab) => tab.id)).not.toContain("starred-tab");
   });
@@ -532,7 +565,7 @@ describe("usePanesStore layouts", () => {
 
     const result = usePanesStore.getState().closeTabBySessionId("session-mirrored");
 
-    expect(result).toEqual({ closed: 2, blockedByPinned: 0 });
+    expect(result).toEqual({ closed: 2 });
     const state = usePanesStore.getState();
     const normalTabIds = panel(state.rootPane).tabs.map((tab) => tab.id);
     expect(normalTabIds).not.toContain("normal-tab");
@@ -550,7 +583,7 @@ describe("usePanesStore layouts", () => {
 
     const result = usePanesStore.getState().closeTabBySessionId("session-pinned");
 
-    expect(result).toEqual({ closed: 1, blockedByPinned: 0 });
+    expect(result).toEqual({ closed: 1 });
     expect(panel(usePanesStore.getState().rootPane).tabs.map((tab) => tab.id)).not.toContain(
       "pinned-tab"
     );
@@ -666,6 +699,51 @@ describe("usePanesStore layouts", () => {
     expect(leaf.restoring).toBe(true);
   });
 
+  // dsh 的 URL 是每次进程启动由 OS 现分配的端口，跨重启必然失效。留着它会让
+  // 窗格先拿死端口建一次 webview（ERR_CONNECTION_REFUSED 的错误页），要等新
+  // 实例起来回填才换掉；清空则直接落到「正在启动」态。
+  it("applyLayoutSnapshotPayload 清掉 dsh 标签的陈旧 URL，但保留普通 browser 的", () => {
+    // 直接构造字面量：createTab 是**终端专用**构造器（内部写死
+    // createTabOfType("terminal", ...)），传 contentType 不会生效。
+    const dshTab = {
+      id: "dsh-tab",
+      title: "DeepSeek Harness",
+      contentType: "dsh",
+      projectId: "",
+      projectPath: "",
+      sessionId: null,
+      browserUrl: "http://127.0.0.1:53157/",
+    } as Tab;
+    const browserTab = {
+      id: "browser-tab",
+      title: "Docs",
+      contentType: "browser",
+      projectId: "",
+      projectPath: "",
+      sessionId: null,
+      browserUrl: "https://example.com/docs",
+    } as Tab;
+    const rootPane = createPanel(dshTab);
+    (rootPane as Panel).tabs.push(browserTab);
+
+    usePanesStore.getState().applyLayoutSnapshotPayload({
+      schemaVersion: 2,
+      layouts: [{
+        id: "dsh-layout",
+        name: "dsh 布局",
+        kind: "normal",
+        rootPane,
+        activePaneId: rootPane.id,
+      }],
+      currentLayoutId: "dsh-layout",
+    });
+
+    const tabs = panel(usePanesStore.getState().rootPane).tabs;
+    expect(tabs.find((t) => t.id === "dsh-tab")?.browserUrl).toBeUndefined();
+    // 普通 browser 标签的 URL 是用户的真实目标，绝不能一起清掉
+    expect(tabs.find((t) => t.id === "browser-tab")?.browserUrl).toBe("https://example.com/docs");
+  });
+
   it("applyLayoutSnapshotPayload 接受 v1/v2，拒绝未知的更高版本", () => {
     const buildPayload = (schemaVersion: number) => {
       const rootPane = createPanel(makeTerminalTab(`tab-v${schemaVersion}`));
@@ -757,7 +835,7 @@ describe("usePanesStore layouts", () => {
 
   it("星标布局不会自动固化工作空间绑定", () => {
     const starred = usePanesStore.getState().layouts.find((l) => l.id === "layout-starred")!;
-    const starredRoot = createPanel(createTab("starred", "/tmp/starred", undefined, "ws-starred"));
+    const starredRoot = createPanel(createTab({ projectId: "starred", projectPath: "/tmp/starred", workspaceName: "ws-starred" }));
     usePanesStore.setState((state) => {
       state.currentLayoutId = starred.id;
       state.rootPane = starredRoot;
@@ -855,11 +933,11 @@ describe("usePanesStore layouts", () => {
   });
 
   it("移动端选择 pane/tab 会触发布局快照保存事件", async () => {
-    const firstTab = createTab("first", "/tmp/first");
-    const secondTab = createTab("second", "/tmp/second");
+    const firstTab = createTab({ projectId: "first", projectPath: "/tmp/first" });
+    const secondTab = createTab({ projectId: "second", projectPath: "/tmp/second" });
     const rootPane = createPanel(firstTab);
     rootPane.tabs.push(secondTab);
-    const secondPane = createPanel(createTab("other", "/tmp/other"));
+    const secondPane = createPanel(createTab({ projectId: "other", projectPath: "/tmp/other" }));
 
     usePanesStore.setState((state) => {
       state.rootPane = {
@@ -888,6 +966,34 @@ describe("usePanesStore layouts", () => {
     window.removeEventListener(TERMINAL_LAYOUT_CHANGED_EVENT, listener);
     expect(reasons).toContain("pane.activate");
     expect(reasons).toContain("tab.select");
+  });
+
+  // resumeId 是恢复身份：变更必须触发快照防抖保存（否则只靠 60s 定时器，
+  // 异常退出会恢复到旧会话）；同值重放（daemon identity 事件补拉）零触发。
+  it("updateTabAgentResumeId 变更触发 resume-id.update，同值重放不触发", async () => {
+    const tab = makeTerminalTab("resume-tab", "session-resume");
+    usePanesStore.setState((state) => {
+      state.layouts.push(makeLayout("layout-resume", "恢复", tab));
+    });
+
+    const reasons: string[] = [];
+    const listener = (event: Event) => {
+      const detail = (event as CustomEvent<{ reason?: string }>).detail;
+      if (detail?.reason) reasons.push(detail.reason);
+    };
+    window.addEventListener(TERMINAL_LAYOUT_CHANGED_EVENT, listener);
+
+    usePanesStore.getState().updateTabAgentResumeId("session-resume", "resume-a", "issued");
+    await waitForMicrotasks();
+    const afterFirst = reasons.filter((r) => r === "resume-id.update").length;
+
+    usePanesStore.getState().updateTabAgentResumeId("session-resume", "resume-a", "issued");
+    await waitForMicrotasks();
+    const afterReplay = reasons.filter((r) => r === "resume-id.update").length;
+
+    window.removeEventListener(TERMINAL_LAYOUT_CHANGED_EVENT, listener);
+    expect(afterFirst).toBe(1);
+    expect(afterReplay).toBe(1);
   });
 
   it("merge 对空 layouts、无效 currentLayoutId 和 rehydrated terminal 做兜底", () => {
@@ -928,7 +1034,7 @@ describe("usePanesStore layouts", () => {
   });
 
   it("当前布局回写 action 修改工作副本而不是隐藏 layout 树", () => {
-    const tab = createTab("current", "/tmp/current");
+    const tab = createTab({ projectId: "current", projectPath: "/tmp/current" });
     usePanesStore.setState((state) => {
       const rootPane = createPanel(tab);
       state.rootPane = rootPane;

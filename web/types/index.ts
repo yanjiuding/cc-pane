@@ -1,5 +1,17 @@
 export type { Project, CreateProjectRequest } from "./project";
 export type {
+  LaunchId,
+  PtySessionId,
+  ResumeId,
+  TabId,
+} from "./ids";
+export {
+  asLaunchId,
+  asPtySessionId,
+  asResumeId,
+  asTabId,
+} from "./ids";
+export type {
   PaneNode,
   Panel,
   SplitPane,
@@ -21,6 +33,9 @@ export type {
   WslLaunchInfo,
   LaunchEffort,
   LaunchAdapterOptions,
+  PiLaunchOptions,
+  PiProjectTrust,
+  PiTransport,
   LaunchExtras,
   TerminalLaunchError,
   TerminalRestoreBlockedReason,
@@ -32,11 +47,23 @@ export type {
   TerminalSession,
   CreateSessionRequest,
   TerminalOutput,
+  TerminalCheckpointUpload,
+  TerminalCheckpointData,
+  TerminalRecoverySnapshot,
+  StoreCheckpointOutcome,
   TerminalSessionOutput,
   ResizeRequest,
   KillReason,
   SessionKilledPayload,
 } from "./terminal";
+export type {
+  PiRpcCommandResponse,
+  PiRpcEvent,
+  PiRpcLaunchRequest,
+  PiRpcSessionPhase,
+  PiRpcSessionSnapshot,
+  PiRpcStartRequest,
+} from "./piRpc";
 export type {
   ProjectCliHookStatus,
   ProjectCliHookGroupStatus,
@@ -88,6 +115,8 @@ export type {
   LaunchProfilePreviewRequest,
   LaunchProfileResolution,
   LaunchProfileRuntime,
+  SkillCompatibility,
+  SkillCompatibilityReason,
   LaunchProfileSkillMode,
   LaunchProfileSkillPolicy,
   LaunchProviderSelection,
@@ -134,14 +163,23 @@ export type {
   WallpaperFit,
   WallpaperPowerSaver,
   WallpaperFileInfo,
+  ImSettings,
+  ImChannelConfig,
+  ImChannelType,
+  ImChannelStatus,
+  ImEventKind,
 } from "./settings";
 export { BUSY_STATUSES, isBusyStatus } from "./settings";
 export type {
   TodoStatus,
   TodoPriority,
+  TodoSortBy,
+  TodoWorkView,
   TodoScope,
   TodoItem,
   TodoSubtask,
+  TodoActivity,
+  TodoSavedFilter,
   CreateTodoRequest,
   UpdateTodoRequest,
   TodoQuery,
@@ -168,10 +206,12 @@ export type {
 export type { McpServerConfig } from "./mcp";
 export type {
   BundledSkill,
+  BundledSkillDelivery,
   DiscoveredExternalSkill,
   ExternalSkillSource,
   InstalledUserSkill,
   SkillInfo,
+  SkillDeliveryMode,
   SkillMarketEntry,
   SkillSummary,
 } from "./skill";
@@ -236,6 +276,16 @@ export type {
 } from "./wsl";
 export type { ContextUsageStatus, ContextUsageSnapshot } from "./contextUsage";
 export type {
+  StagedTaskQueueImage,
+  TaskQueueControlPatch,
+  TaskQueueItem,
+  TaskQueueItemDraft,
+  TaskQueueItemState,
+  TaskQueueReason,
+  TaskQueueSnapshot,
+  TaskQueueState,
+} from "./taskQueue";
+export type {
   TaskBindingStatus,
   TaskBindingRole,
   TaskBinding,
@@ -253,3 +303,64 @@ export type {
   PlanCollaborationEntry,
   PlanCollaboration,
 } from "./orchestrator";
+export type {
+  CanvasDisplayMode,
+  CanvasMediaKind,
+  CanvasMediaOperation,
+  CanvasMediaRunStatus,
+  CanvasMediaProjection,
+  CanvasMediaCapabilities,
+  CanvasMediaEdgeProjection,
+  NodeVisualState,
+  PipeEventKind,
+  PipeEventPhase,
+  PipeEventWire,
+  CanvasPipeEvent,
+  CanvasNodePosition,
+  CanvasNodeProjection,
+  CanvasSnapshotNode,
+  CanvasSnapshotV1,
+  CanvasSnapshotV2,
+  CanvasSnapshot,
+  CanvasSnapshotPatch,
+  CanvasSnapshotScope,
+  PipeEdge,
+  PipeEvent,
+  CanvasProjectionInput,
+} from "./canvas";
+export type {
+  MediaKind,
+  MediaOperation,
+  MediaRunStatus,
+  MediaProtocol,
+  MediaCachePolicy,
+  MediaScope,
+  MediaCanvasScope,
+  MediaCanvasSpace,
+  ComfyInputSpec,
+  ComfyNodeInputGroups,
+  ComfyNodeDefinition,
+  ComfyNodeBranch,
+  ComfyObjectInfoResponse,
+  ComfySystemInfo,
+  ComfyDeviceInfo,
+  ComfySystemStats,
+  ComfyMemoryReleaseResult,
+  MediaProviderCapabilities,
+  MediaProviderRef,
+  MediaNode,
+  MediaRun,
+  MediaAsset,
+  MediaEdge,
+  CreateMediaRunRequest,
+  ReplayMediaRunRequest,
+  MediaQueueSnapshot,
+  MediaResourceSnapshot,
+  MediaSchedulerSnapshot,
+} from "./media";
+export { classifyComfyNode } from "./media";
+export type {
+  ComfyWorkflowDiff,
+  ComfyWorkflowTemplate,
+  ComfyWorkflowTemplateVersion,
+} from "./comfyWorkflowTemplate";

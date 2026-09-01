@@ -1,6 +1,7 @@
 import type { ParseKeys } from "i18next";
 import type { LucideIcon } from "lucide-react";
 import {
+  BarChart3,
   Bell,
   Bot,
   Cable,
@@ -13,7 +14,10 @@ import {
   Keyboard,
   LibraryBig,
   ListChecks,
+  MessageSquare,
   Mic,
+  Package,
+  Palette,
   PanelsTopLeft,
   Settings,
   Share2,
@@ -22,28 +26,40 @@ import {
 } from "lucide-react";
 
 export type SettingsGroupId =
-  | "guide"
-  | "appearance"
-  | "ai"
+  | "application"
+  | "services";
+
+export type SettingsPageId =
+  | "general"
+  | "terminal"
+  | "ai-tools"
   | "system"
-  | "companion"
+  | "ccchan"
+  | "setup-guide"
   | "experimental"
+  | "usage-stats"
   | "about";
 
 export type SettingsPaneId =
   | "setup-guide"
+  | "theme"
+  | "theme-shape"
   | "general"
+  | "usage-stats"
   | "wallpaper"
   | "terminal"
   | "shortcuts"
   | "quick-commands"
   | "modules"
   | "provider"
+  | "provider-credentials"
   | "cli-launchers"
   | "shared-mcp"
+  | "skills"
   | "proxy"
   | "web-access"
   | "notification"
+  | "im-bridge"
   | "screenshot"
   | "voice"
   | "ccchan"
@@ -65,10 +81,18 @@ export interface SettingsPaneDefinition {
   icon: LucideIcon;
   titleKey: SettingsTranslationKey;
   descriptionKey?: SettingsTranslationKey;
-  group: SettingsGroupId;
+  page: SettingsPageId;
   searchEntries: readonly SettingsSearchEntry[];
   availability?: "tauri" | "non-mac";
   layout?: "default" | "wide";
+}
+
+export interface SettingsPageDefinition {
+  id: SettingsPageId;
+  icon: LucideIcon;
+  titleKey: SettingsTranslationKey;
+  group: SettingsGroupId;
+  paneIds: readonly SettingsPaneId[];
 }
 
 export interface SettingsEnvironment {
@@ -80,13 +104,74 @@ export const SETTINGS_GROUPS: ReadonlyArray<{
   id: SettingsGroupId;
   titleKey: SettingsTranslationKey;
 }> = [
-  { id: "guide", titleKey: "groups.guide" },
-  { id: "appearance", titleKey: "groups.appearance" },
-  { id: "ai", titleKey: "groups.ai" },
-  { id: "system", titleKey: "groups.system" },
-  { id: "companion", titleKey: "groups.companion" },
-  { id: "experimental", titleKey: "groups.experimental" },
-  { id: "about", titleKey: "groups.about" },
+  { id: "application", titleKey: "groups.application" },
+  { id: "services", titleKey: "groups.services" },
+];
+
+export const SETTINGS_PAGES: readonly SettingsPageDefinition[] = [
+  {
+    id: "general",
+    icon: Settings,
+    titleKey: "pages.general.title",
+    group: "application",
+    paneIds: ["general", "theme", "theme-shape", "wallpaper", "modules"],
+  },
+  {
+    id: "terminal",
+    icon: Terminal,
+    titleKey: "pages.terminal.title",
+    group: "application",
+    paneIds: ["terminal", "shortcuts"],
+  },
+  {
+    id: "ai-tools",
+    icon: Bot,
+    titleKey: "pages.aiTools.title",
+    group: "application",
+    paneIds: ["provider", "provider-credentials", "cli-launchers", "shared-mcp", "skills", "quick-commands"],
+  },
+  {
+    id: "system",
+    icon: Globe,
+    titleKey: "pages.system.title",
+    group: "services",
+    paneIds: ["proxy", "web-access", "notification", "im-bridge", "screenshot", "voice"],
+  },
+  {
+    id: "ccchan",
+    icon: Bot,
+    titleKey: "ccchanTitle",
+    group: "services",
+    paneIds: ["ccchan"],
+  },
+  {
+    id: "experimental",
+    icon: FlaskConical,
+    titleKey: "experimental.title",
+    group: "services",
+    paneIds: ["experimental"],
+  },
+  {
+    id: "usage-stats",
+    icon: BarChart3,
+    titleKey: "pages.usageStats.title",
+    group: "services",
+    paneIds: ["usage-stats"],
+  },
+  {
+    id: "setup-guide",
+    icon: ListChecks,
+    titleKey: "setupGuide.title",
+    group: "services",
+    paneIds: ["setup-guide"],
+  },
+  {
+    id: "about",
+    icon: Info,
+    titleKey: "pages.about.title",
+    group: "services",
+    paneIds: ["about"],
+  },
 ];
 
 export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
@@ -95,7 +180,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     icon: ListChecks,
     titleKey: "setupGuide.title",
     descriptionKey: "setupGuide.description",
-    group: "guide",
+    page: "setup-guide",
     searchEntries: [{
       id: "workflow-checklist",
       titleKey: "setupGuide.title",
@@ -105,10 +190,28 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     }],
   },
   {
+    id: "theme",
+    icon: Palette,
+    titleKey: "theme.title",
+    page: "general",
+    searchEntries: [
+      { id: "color", titleKey: "theme.colorTitle", descriptionKey: "theme.colorDescription", keywordsKey: "searchKeywords.theme", targetSectionId: "theme-color" },
+    ],
+  },
+  {
+    id: "theme-shape",
+    icon: Palette,
+    titleKey: "theme.shapeTabTitle",
+    page: "general",
+    searchEntries: [
+      { id: "shape", titleKey: "theme.shapeTitle", descriptionKey: "theme.shapeDescription", keywordsKey: "searchKeywords.themeShape", targetSectionId: "theme-shape" },
+    ],
+  },
+  {
     id: "general",
     icon: Settings,
     titleKey: "general",
-    group: "appearance",
+    page: "general",
     searchEntries: [
       { id: "startup", titleKey: "autoStart", keywordsKey: "searchKeywords.general", targetSectionId: "general-root" },
       { id: "history", titleKey: "localHistoryEnabled", descriptionKey: "localHistoryEnabledDesc", targetSectionId: "general-root" },
@@ -121,11 +224,25 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     ],
   },
   {
+    id: "usage-stats",
+    icon: BarChart3,
+    titleKey: "usageStats.title",
+    descriptionKey: "usageStats.description",
+    page: "usage-stats",
+    searchEntries: [{
+      id: "usage-trends",
+      titleKey: "usageStats.title",
+      descriptionKey: "usageStats.description",
+      keywordsKey: "searchKeywords.usageStats",
+      targetSectionId: "usage-stats-root",
+    }],
+  },
+  {
     id: "wallpaper",
     icon: Image,
     titleKey: "wallpaper",
     descriptionKey: "wallpaperDesc",
-    group: "appearance",
+    page: "general",
     searchEntries: [
       { id: "media", titleKey: "wallpaperImage", descriptionKey: "wallpaperImageHint", keywordsKey: "searchKeywords.wallpaper", targetSectionId: "wallpaper-root" },
     ],
@@ -135,11 +252,15 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     id: "terminal",
     icon: Terminal,
     titleKey: "terminal",
-    group: "appearance",
+    page: "terminal",
     searchEntries: [
       { id: "font", titleKey: "fontSize", descriptionKey: "fontFamilyCjkHint", keywordsKey: "searchKeywords.font", targetSectionId: "terminal-font" },
       { id: "theme", titleKey: "terminalTheme", targetSectionId: "terminal-root" },
       { id: "renderer", titleKey: "rendererMode", descriptionKey: "rendererHint", targetSectionId: "terminal-root" },
+      { id: "path-links", titleKey: "pathLinksEnabled", descriptionKey: "pathLinksEnabledHint", targetSectionId: "terminal-path-links" },
+      { id: "context-usage", titleKey: "showContextUsage", descriptionKey: "showContextUsageHint", targetSectionId: "terminal-context-usage" },
+      { id: "status-bar", titleKey: "showStatusBar", descriptionKey: "showStatusBarHint", targetSectionId: "terminal-status-bar" },
+      { id: "task-queue", titleKey: "taskQueueEnabled", descriptionKey: "taskQueueEnabledHint", targetSectionId: "terminal-task-queue" },
       { id: "session-priority", titleKey: "lowerSessionPriority", descriptionKey: "lowerSessionPriorityHint", targetSectionId: "terminal-root" },
       { id: "daemon", titleKey: "terminalDaemon", descriptionKey: "terminalDaemonHint", targetSectionId: "terminal-root" },
     ],
@@ -149,7 +270,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     icon: Keyboard,
     titleKey: "shortcuts",
     descriptionKey: "shortcutsHint",
-    group: "appearance",
+    page: "terminal",
     searchEntries: [
       { id: "bindings", titleKey: "shortcutsTitle", descriptionKey: "shortcutsHint", keywordsKey: "searchKeywords.shortcuts", targetSectionId: "shortcuts-list" },
     ],
@@ -159,7 +280,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     icon: PanelsTopLeft,
     titleKey: "modules.title",
     descriptionKey: "modules.description",
-    group: "appearance",
+    page: "general",
     searchEntries: [
       {
         id: "placement",
@@ -173,24 +294,36 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
   {
     id: "provider",
     icon: Cloud,
-    titleKey: "provider",
-    descriptionKey: "providerDesc",
-    group: "ai",
+    titleKey: "launchProfilesTab",
+    page: "ai-tools",
     searchEntries: [
-      { id: "providers", titleKey: "providerTitle", descriptionKey: "providerDesc", keywordsKey: "searchKeywords.provider", targetSectionId: "provider-root" },
+      { id: "launch-profiles", titleKey: "launchProfilesTab", keywordsKey: "searchKeywords.provider", targetSectionId: "provider-root" },
     ],
     layout: "wide",
   },
-  { id: "cli-launchers", icon: Cable, titleKey: "cliLaunchers", descriptionKey: "cliLaunchersDesc", group: "ai", searchEntries: [
+  {
+    id: "provider-credentials",
+    icon: Cloud,
+    titleKey: "providerCredentialsTab",
+    page: "ai-tools",
+    searchEntries: [
+      { id: "provider-credentials", titleKey: "providerCredentialsTab", keywordsKey: "searchKeywords.provider", targetSectionId: "provider-credentials-root" },
+    ],
+    layout: "wide",
+  },
+  { id: "cli-launchers", icon: Cable, titleKey: "cliLaunchers", descriptionKey: "cliLaunchersDesc", page: "ai-tools", searchEntries: [
     { id: "commands", titleKey: "cliLaunchersTitle", descriptionKey: "cliLaunchersDesc", targetSectionId: "cli-launchers-root" },
   ] },
-  { id: "shared-mcp", icon: Share2, titleKey: "sharedMcp.title", descriptionKey: "sharedMcp.importHint", group: "ai", searchEntries: [
+  { id: "shared-mcp", icon: Share2, titleKey: "sharedMcp.title", descriptionKey: "sharedMcp.importHint", page: "ai-tools", searchEntries: [
     { id: "servers", titleKey: "sharedMcp.title", keywordsKey: "searchKeywords.mcp", targetSectionId: "shared-mcp-root" },
   ] },
-  { id: "proxy", icon: Globe, titleKey: "proxy", group: "system", searchEntries: [
+  { id: "skills", icon: Package, titleKey: "skills", page: "ai-tools", searchEntries: [
+    { id: "library", titleKey: "skills", keywordsKey: "searchKeywords.skills", targetSectionId: "skills-root" },
+  ], layout: "wide" },
+  { id: "proxy", icon: Globe, titleKey: "proxy", page: "system", searchEntries: [
     { id: "connection", titleKey: "proxyTitle", keywordsKey: "searchKeywords.proxy", targetSectionId: "proxy-root" },
   ] },
-  { id: "web-access", icon: Wifi, titleKey: "webAccessTitle", descriptionKey: "webAccessDescription", group: "system", searchEntries: [
+  { id: "web-access", icon: Wifi, titleKey: "webAccessTitle", descriptionKey: "webAccessDescription", page: "system", searchEntries: [
     { id: "remote", titleKey: "webAccessTitle", keywordsKey: "searchKeywords.webAccess", targetSectionId: "web-access-root" },
   ] },
   {
@@ -198,7 +331,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     icon: LibraryBig,
     titleKey: "quickCommands.title",
     descriptionKey: "quickCommands.description",
-    group: "system",
+    page: "ai-tools",
     layout: "wide",
     searchEntries: [{
       id: "library",
@@ -208,24 +341,27 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
       targetSectionId: "quick-commands-root",
     }],
   },
-  { id: "notification", icon: Bell, titleKey: "notification", descriptionKey: "notificationDescription", group: "system", searchEntries: [
+  { id: "notification", icon: Bell, titleKey: "notification", descriptionKey: "notificationDescription", page: "system", searchEntries: [
     { id: "events", titleKey: "notificationTitle", keywordsKey: "searchKeywords.notification", targetSectionId: "notification-controls" },
+  ] },
+  { id: "im-bridge", icon: MessageSquare, titleKey: "imBridge", descriptionKey: "imBridgeDescription", page: "system", availability: "tauri", searchEntries: [
+    { id: "channels", titleKey: "imBridgeTitle", descriptionKey: "imBridgeDescription", keywordsKey: "searchKeywords.imBridge", targetSectionId: "im-bridge-root" },
   ] },
   {
     id: "screenshot",
     icon: Camera,
     titleKey: "screenshot",
     descriptionKey: "screenshotDesc",
-    group: "system",
+    page: "system",
     searchEntries: [
       { id: "capture", titleKey: "screenshotTitle", descriptionKey: "screenshotDesc", keywordsKey: "searchKeywords.screenshot", targetSectionId: "screenshot-root" },
     ],
     availability: "non-mac",
   },
-  { id: "voice", icon: Mic, titleKey: "voice", descriptionKey: "voiceDesc", group: "system", searchEntries: [
+  { id: "voice", icon: Mic, titleKey: "voice", descriptionKey: "voiceDesc", page: "system", searchEntries: [
     { id: "input", titleKey: "voiceTitle", descriptionKey: "voiceDesc", keywordsKey: "searchKeywords.voice", targetSectionId: "voice-root" },
   ] },
-  { id: "ccchan", icon: Bot, titleKey: "ccchanTitle", descriptionKey: "ccchanDescription", group: "companion", searchEntries: [
+  { id: "ccchan", icon: Bot, titleKey: "ccchanTitle", descriptionKey: "ccchanDescription", page: "ccchan", searchEntries: [
     { id: "companion", titleKey: "ccchanTitle", keywordsKey: "searchKeywords.ccchan", targetSectionId: "ccchan-root" },
   ] },
   {
@@ -233,7 +369,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     icon: FlaskConical,
     titleKey: "experimental.title",
     descriptionKey: "experimental.description",
-    group: "experimental",
+    page: "experimental",
     searchEntries: [{
       id: "features",
       titleKey: "experimental.title",
@@ -242,7 +378,7 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
       targetSectionId: "experimental-root",
     }],
   },
-  { id: "about", icon: Info, titleKey: "about", group: "about", searchEntries: [
+  { id: "about", icon: Info, titleKey: "about", page: "about", searchEntries: [
     { id: "application", titleKey: "aboutTitle", keywordsKey: "searchKeywords.about", targetSectionId: "about-root" },
   ] },
 ];
@@ -260,6 +396,37 @@ export function getVisibleSettingsPanes(
   environment: SettingsEnvironment,
 ): SettingsPaneDefinition[] {
   return SETTINGS_PANES.filter((pane) => isSettingsPaneAvailable(pane, environment));
+}
+
+export function getVisibleSettingsPages(
+  panes: readonly SettingsPaneDefinition[],
+): SettingsPageDefinition[] {
+  const visiblePaneIds = new Set(panes.map((pane) => pane.id));
+  return SETTINGS_PAGES.filter((page) =>
+    page.paneIds.some((paneId) => visiblePaneIds.has(paneId))
+  );
+}
+
+export function getSettingsPage(id: SettingsPageId): SettingsPageDefinition {
+  const page = SETTINGS_PAGES.find((candidate) => candidate.id === id);
+  if (!page) throw new Error(`Unknown settings page: ${id}`);
+  return page;
+}
+
+export function getSettingsPageForPane(paneId: SettingsPaneId): SettingsPageDefinition {
+  const page = SETTINGS_PAGES.find((candidate) => candidate.paneIds.includes(paneId));
+  if (!page) throw new Error(`No settings page contains pane: ${paneId}`);
+  return page;
+}
+
+export function getSettingsPanesForPage(
+  pageId: SettingsPageId,
+  panes: readonly SettingsPaneDefinition[] = SETTINGS_PANES,
+): SettingsPaneDefinition[] {
+  const page = getSettingsPage(pageId);
+  return page.paneIds
+    .map((paneId) => panes.find((pane) => pane.id === paneId))
+    .filter((pane): pane is SettingsPaneDefinition => pane !== undefined);
 }
 
 export function getSettingsPane(id: SettingsPaneId): SettingsPaneDefinition {

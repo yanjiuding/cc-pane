@@ -27,8 +27,7 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useLaunchProfilesStore, useProvidersStore, useSettingsStore, useSshMachinesStore } from "@/stores";
+import { useLaunchProfilesStore, useProvidersStore, useSettingsStore, useSshMachinesStore, useWorkspacesStore } from "@/stores";
 import { projectCliHooksService } from "@/services";
 import { providerService } from "@/services/providerService";
 import { isTauriRuntime } from "@/services/runtime";
@@ -50,7 +49,10 @@ import type {
   Workspace, WorkspaceLaunchEnvironment,
 } from "@/types";
 import AddSshProjectDialog from "./AddSshProjectDialog";
+import ArchiveMenuItem from "./ArchiveMenuItem";
+import WorkspaceBadges from "./WorkspaceBadges";
 import WorkspaceAppearanceMenu from "./WorkspaceAppearanceMenu";
+import { sidebarEntityCountClass, sidebarEntityRowClass } from "./sidebarStyles";
 import WorkspaceColorDot from "./WorkspaceColorDot";
 import WorkspaceGroupDialog from "./WorkspaceGroupDialog";
 import { normalizeWorkspaceProjects } from "./workspaceProjects";
@@ -63,7 +65,6 @@ import {
   normalizeSidebarFavoriteLaunchActionIds,
   type SidebarCliLaunchItem,
 } from "./launchMenu";
-
 interface WorkspaceItemProps {
   ws: Workspace;
   expanded: boolean;
@@ -81,6 +82,8 @@ interface WorkspaceItemProps {
   onOpenEnvironment: (ws: Workspace) => void;
   onOpenInFileBrowser?: (path: string) => void;
   dragHandleProps?: ButtonHTMLAttributes<HTMLButtonElement>;
+  countOverride?: number; // 头部计数徽章覆盖值（终端模式=终端数）
+  availableCliToolIds?: ReadonlySet<string>;
 }
 
 export default function WorkspaceItem({
@@ -97,9 +100,8 @@ export default function WorkspaceItem({
   onGitClone,
   onSetPath,
   onClearPath,
-  onOpenEnvironment,
-  onOpenInFileBrowser,
-  dragHandleProps,
+  onOpenEnvironment, onOpenInFileBrowser,
+  dragHandleProps, countOverride, availableCliToolIds,
 }: WorkspaceItemProps) {
   const { t } = useTranslation(["sidebar", "common"]);
   const projects = normalizeWorkspaceProjects(ws.projects);
@@ -117,7 +119,9 @@ export default function WorkspaceItem({
   const [sshDialogOpen, setSshDialogOpen] = useState(false);
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
 
+  const setArchived = useWorkspacesStore((state) => state.setArchived);
   const isDefaultWorkspace = !!workspace.isDefault;
+  const isArchived = !!workspace.archivedAt;
   const displayName = workspace.alias
     || (isDefaultWorkspace ? t("defaultWorkspaceName", { defaultValue: "默认工作空间" }) : workspace.name);
   const rootProject = projects.find((project) => !project.ssh);
@@ -139,13 +143,13 @@ export default function WorkspaceItem({
     machines: sshMachines,
     environment: "ssh",
   }).issue;
-  const cliLaunchItems = buildSidebarCliLaunchItems(t, canLaunchWsl, canLaunchSsh);
+  const cliLaunchItems = buildSidebarCliLaunchItems(t, canLaunchWsl, canLaunchSsh, availableCliToolIds);
   const nonFavoriteCliLaunchItems = groupSidebarCliLaunchItems(cliLaunchItems, favoriteLaunchIds).more;
   const favoriteLaunchActions = filterSidebarFavoriteLaunchActions(
-    buildSidebarLaunchActions(t, canLaunchWsl, canLaunchSsh),
+    buildSidebarLaunchActions(t, canLaunchWsl, canLaunchSsh, availableCliToolIds),
     favoriteLaunchIds,
   );
-  const allLaunchActions = buildSidebarLaunchActions(t, canLaunchWsl, canLaunchSsh);
+  const allLaunchActions = buildSidebarLaunchActions(t, canLaunchWsl, canLaunchSsh, availableCliToolIds);
   const hideNonFavoriteLaunchActions = settings?.general.hideNonFavoriteLaunchActions ?? false;
   const shouldHideNonFavoriteLaunchActions = hideNonFavoriteLaunchActions && favoriteLaunchActions.length > 0;
   const formatLaunchIssue = useCallback((
@@ -385,7 +389,7 @@ export default function WorkspaceItem({
             role="button"
             tabIndex={0}
             aria-expanded={expanded}
-            className={`relative w-full group flex items-center justify-between gap-2 px-3 py-2 rounded-lg transition-colors duration-[var(--dur-fast)] ${
+            className={`${sidebarEntityRowClass} flex items-center justify-between gap-2 ${
               expanded
                 ? "bg-[var(--app-active-bg)] text-[var(--app-accent)]"
                 : isDefaultWorkspace
@@ -404,7 +408,7 @@ export default function WorkspaceItem({
             {expanded ? (
               <span
                 aria-hidden="true"
-                className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-[var(--app-accent)]"
+                className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full bg-[var(--app-accent)]"
               />
             ) : null}
             <div className="flex min-w-0 items-center gap-1.5">
@@ -420,7 +424,7 @@ export default function WorkspaceItem({
                 >
                   <GripVertical className="h-3 w-3" />
                 </button>
-              ) : null}
+              ) : <span aria-hidden="true" className="h-4 w-3 -ml-1 shrink-0" />}
               <ChevronRight
                 className={`w-3.5 h-3.5 shrink-0 transition-transform ${expanded ? "rotate-90 text-[var(--app-accent)]" : "text-[var(--app-text-tertiary)]"}`}
               />
@@ -432,33 +436,23 @@ export default function WorkspaceItem({
                 <Folder className="w-4 h-4 shrink-0 text-[var(--app-text-tertiary)] group-hover:text-[var(--app-text-secondary)] transition-colors" />
               )}
               {workspace.color ? <WorkspaceColorDot color={workspace.color} /> : null}
-              <span className="truncate text-[14px] font-medium">{displayName}</span>
-              {isDefaultWorkspace ? (
-                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-semibold tracking-wide bg-[color-mix(in_srgb,var(--app-accent)_16%,transparent)] text-[var(--app-accent)]">
-                  {t("defaultBadge", { defaultValue: "默认" })}
-                </span>
-              ) : null}
-              {showWslBadge ? (
-                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-semibold tracking-wide bg-[color-mix(in_srgb,var(--app-accent)_16%,transparent)] text-[var(--app-accent)]">
-                  WSL
-                </span>
-              ) : null}
-              {boundProvider && defaultEnvironment !== "wsl" ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-medium bg-[color-mix(in_srgb,var(--app-text-primary)_8%,transparent)] text-[var(--app-text-secondary)]">
-                      {boundProvider.name}
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">Provider: {boundProvider.name}</TooltipContent>
-                </Tooltip>
-              ) : null}
+              <span className="truncate text-[13px] font-medium">{displayName}</span>
+              <WorkspaceBadges
+                isDefault={isDefaultWorkspace}
+                showWsl={showWslBadge}
+                isArchived={isArchived}
+                providerName={
+                  boundProvider && defaultEnvironment !== "wsl"
+                    ? boundProvider.name
+                    : undefined
+                }
+              />
             </div>
             <span
-              className="shrink-0 text-[12px] font-medium tabular-nums leading-none min-w-[22px] text-center px-2 py-1 rounded-full text-[var(--app-text-tertiary)] group-hover:text-[var(--app-text-secondary)] transition-colors"
+              className={sidebarEntityCountClass}
               style={{ background: "color-mix(in srgb, var(--app-text-primary) 8%, transparent)" }}
             >
-              {projects.length}
+              {countOverride ?? projects.length}
             </span>
           </div>
         </ContextMenuTrigger>
@@ -674,6 +668,11 @@ export default function WorkspaceItem({
                 onNewGroup={() => setGroupDialogOpen(true)}
               />
               <ContextMenuSeparator />
+              <ArchiveMenuItem
+                target="workspace"
+                archivedAt={workspace.archivedAt}
+                onToggle={(next) => void setArchived(workspace.name, next)}
+              />
               <ContextMenuItem variant="destructive" onClick={() => onDelete(workspace)}>
                 <Trash2 /> {t("deleteWorkspace")}
               </ContextMenuItem>
@@ -683,7 +682,7 @@ export default function WorkspaceItem({
       </ContextMenu>
 
       {expanded ? (
-        <div className="mx-3 mb-2 overflow-hidden rounded-2xl border border-[var(--app-border)] bg-[var(--app-glass-bg)]">
+        <div className="mb-1 ml-[22px] border-l border-[var(--app-border)] pl-3">
           {children}
         </div>
       ) : null}

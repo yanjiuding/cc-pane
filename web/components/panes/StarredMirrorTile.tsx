@@ -1,7 +1,8 @@
-import { useContext } from "react";
+import { useContext, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Star } from "lucide-react";
 import { LayoutVisibilityContext } from "@/contexts/LayoutVisibilityContext";
+import { useTabViewStateStore } from "@/stores/useTabViewStateStore";
 import TerminalView from "./TerminalView";
 import type { StarredMirrorTileData } from "./starredMirrors";
 
@@ -24,6 +25,28 @@ const noop = () => {};
 export default function StarredMirrorTile({ tile, onJump }: StarredMirrorTileProps) {
   const { t } = useTranslation("panes");
   const layoutVisible = useContext(LayoutVisibilityContext);
+
+  // 可见性上报：owner 是被镜像的那个 tab，role=mirror。
+  //
+  // 这条上报正是修「星标页正看着、原 tab 却休眠」的关键：聚合按 owner 算
+  // 「任一视图可见」，原 tab 的 primary 视图隐藏时，mirror 这条会把
+  // anyVisible 顶住。
+  //
+  // 写侧在这里，读侧经 visibilityOwnerId/viewRole 传给 TerminalView——镜像的
+  // 降档判据从此看聚合（全部视图都不可见才降），焦点判据看 mirror 单视图
+  // （上报只有 visible/hidden，永不 active，故不会抢 refit/focus）。
+  const tabId = tile.tabId;
+  useEffect(() => {
+    useTabViewStateStore
+      .getState()
+      .reportView(tabId, "mirror", layoutVisible ? "visible" : "hidden");
+  }, [tabId, layoutVisible]);
+
+  useEffect(() => {
+    return () => {
+      useTabViewStateStore.getState().removeView(tabId, "mirror");
+    };
+  }, [tabId]);
 
   return (
     <div
@@ -57,9 +80,9 @@ export default function StarredMirrorTile({ tile, onJump }: StarredMirrorTilePro
           <TerminalView
             sessionId={tile.sessionId}
             projectPath={tile.projectPath}
-            isActive={layoutVisible}
-            isVisible={layoutVisible}
             layoutActive={layoutVisible}
+            visibilityOwnerId={tile.tabId}
+            viewRole="mirror"
             drivesBackendPty={false}
             onSessionCreated={noop}
           />

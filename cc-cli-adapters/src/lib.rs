@@ -9,13 +9,16 @@
 mod atomic_file;
 mod claude;
 mod codex;
+pub mod context_size;
 mod cursor;
 mod fs_atomic;
 mod gemini;
 mod glm;
 mod grok;
 mod kimi;
+mod omp;
 mod opencode;
+mod pi;
 
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
@@ -24,7 +27,15 @@ pub use gemini::GeminiAdapter;
 pub use glm::GlmAdapter;
 pub use grok::GrokAdapter;
 pub use kimi::KimiAdapter;
+pub use omp::OmpAdapter;
 pub use opencode::OpenCodeAdapter;
+pub use pi::{
+    cleanup_omp_managed_state, cleanup_pi_family_managed_state, cleanup_pi_managed_state,
+    pi_managed_sessions_dir, pi_managed_state_dir, pi_managed_state_key, PiAdapter,
+    PiAdapterOptions, PiProjectTrust, PiTransport, OMP_AGENT_HOME_DIR, OMP_MANAGED_STATE_DIR_NAME,
+    PI_AGENT_HOME_DIR, PI_CODING_AGENT_DIR_ENV, PI_CODING_AGENT_SESSION_DIR_ENV,
+    PI_MANAGED_STATE_DIR_NAME,
+};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -34,12 +45,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HookCommandShell {
+pub enum HookCommandShell {
     Posix,
     Windows,
 }
 
-pub(crate) fn build_guarded_hook_command(
+/// 生成带存在性守卫的 hook 命令行。
+///
+/// 对外开放是因为 dsh 也要这个形态：它的 `dsh-hooks-claude-code` 桥读的是
+/// Claude Code 形状的 `hooks.json`，命令串必须与我们写给 Claude 的一致
+/// （守卫写法、Windows 上不能再套一层 `cmd.exe` 这两条尤其不能各写一份）。
+pub fn build_guarded_hook_command(
     binary_path: &Path,
     subcommand: &str,
     shell: HookCommandShell,
@@ -51,14 +67,17 @@ pub(crate) fn build_guarded_hook_command(
             format!("if [ -x {quoted} ]; then {quoted} {subcommand}; fi")
         }
         HookCommandShell::Windows => {
-            format!(r#"cmd.exe /D /C if exist "{path}" "{path}" {subcommand}"#)
+            // The CLI already runs hook commands through the Windows host shell.
+            // Starting another cmd.exe here makes the hook consume Claude's JSON
+            // stdin as shell input instead of forwarding it to the executable.
+            format!(r#"if exist "{path}" "{path}" {subcommand}"#)
         }
     }
 }
 
 pub(crate) fn is_guarded_hook_command(command: &str) -> bool {
     let command = command.trim_start();
-    command.starts_with("if [ -x ") || command.starts_with("cmd.exe /D /C if exist ")
+    command.starts_with("if [ -x ") || command.starts_with("if exist ")
 }
 
 /// 创建不弹窗的 Command（Windows 自动设置 CREATE_NO_WINDOW）
@@ -78,6 +97,51 @@ pub fn no_window_command(program: &str) -> std::process::Command {
     }
 }
 
+/// Run a script in a WSL distribution through bash stdin and optionally forward
+/// environment values with `WSLENV`.
+///
+/// WSL's Windows-to-Linux argv conversion can corrupt shell syntax. Keeping
+/// the script on stdin avoids that translation boundary; `/u` forwards the
+/// small set of required values without embedding them in an argv payload.
+#[cfg(windows)]
+pub fn run_wsl_script_via_stdin(
+    wsl_path: &Path,
+    distro: &str,
+    script: &str,
+    envs: &[(&str, &str)],
+) -> Option<std::process::Output> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut command = no_window_command(&wsl_path.to_string_lossy());
+    command.args(["-d", distro, "bash", "-l", "-s"]);
+    if !envs.is_empty() {
+        let forwarded = envs
+            .iter()
+            .map(|(name, _)| format!("{name}/u"))
+            .collect::<Vec<_>>()
+            .join(":");
+        // Append rather than replace a user-provided forwarding map.
+        let wslenv = match std::env::var("WSLENV") {
+            Ok(existing) if !existing.is_empty() => format!("{existing}:{forwarded}"),
+            _ => forwarded,
+        };
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.env("WSLENV", wslenv);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+    let output = child.wait_with_output().ok()?;
+    output.status.success().then_some(output)
+}
+
 /// 带超时执行子进程，返回 stdout（超时或失败返回 None）
 ///
 /// 使用轮询方案，能正确 kill 超时进程，避免僵尸进程。
@@ -87,11 +151,24 @@ pub fn run_with_timeout(
     args: &[String],
     timeout: Duration,
 ) -> Option<String> {
+    run_with_timeout_env(cmd, args, timeout, &[])
+}
+
+/// 同 `run_with_timeout`，附加环境变量注入（守卫/去干扰类 env）。
+pub fn run_with_timeout_env(
+    cmd: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+    envs: &[(&str, &str)],
+) -> Option<String> {
     let mut cmd = no_window_command(&cmd.to_string_lossy());
     cmd.args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .stdin(std::process::Stdio::null());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
 
     let mut child = cmd.spawn().ok()?;
 
@@ -136,17 +213,85 @@ pub fn resolve_executable(executable: &str) -> Result<PathBuf> {
         }
     }
 
-    find_executable_in_dirs(
+    if let Some(found) = find_executable_in_dirs(
         executable,
         &candidate_executable_dirs(),
         &executable_extensions(),
-    )
-    .ok_or_else(|| {
-        anyhow!(
-            "{} CLI not found in PATH or common install locations",
-            executable
-        )
+    ) {
+        return Ok(found);
+    }
+
+    // 最后兜底：同步抓一次 login-shell PATH（进程级缓存，最多阻塞一次）。
+    // 覆盖首启无 cached_path 的窗口期与非白名单包管理器（macOS GUI 环境）。
+    #[cfg(not(windows))]
+    {
+        let extra_dirs = login_shell_path_dirs();
+        if !extra_dirs.is_empty() {
+            if let Some(found) =
+                find_executable_in_dirs(executable, extra_dirs, &executable_extensions())
+            {
+                return Ok(found);
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "{} CLI not found in PATH or common install locations",
+        executable
+    ))
+}
+
+/// login-shell PATH 的进程级缓存（失败也缓存空，整个进程最多阻塞一次）。
+///
+/// 只在 `resolve_executable` 白名单全部落空时才触发——即"本来就要报
+/// not found"的路径上，最坏多等一次 shell 启动（8s 超时兜底）。
+#[cfg(not(windows))]
+fn login_shell_path_dirs() -> &'static [PathBuf] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        // 递归守卫：shell rc 里若有触发环境解析的钩子，此变量已置位
+        if std::env::var_os("CCPANES_RESOLVING_ENVIRONMENT").is_some() {
+            return Vec::new();
+        }
+        let shell = resolve_login_shell();
+        let output = run_with_timeout_env(
+            Path::new(&shell),
+            &["-ilc".to_string(), "echo $PATH".to_string()],
+            Duration::from_secs(8),
+            // 对齐 src-tauri 的 resolve_path_from_shell：防 rc 递归 + 防 tmux 劫持
+            &[
+                ("CCPANES_RESOLVING_ENVIRONMENT", "1"),
+                ("ZSH_TMUX_AUTOSTART", "false"),
+            ],
+        );
+        output.as_deref().map(split_path_dirs).unwrap_or_default()
     })
+}
+
+/// 从 shell 输出中提取 PATH 目录列表。
+///
+/// login shell 可能往 stdout 打招呼语/会话恢复提示（实战教训见 src-tauri
+/// 的 `sanitize_path_output`），取**最后一个**含路径分隔的非空行再拆分。
+#[cfg_attr(windows, allow(dead_code))] // 生产调用方在 cfg(not(windows)) 的兜底链路里
+fn split_path_dirs(raw: &str) -> Vec<PathBuf> {
+    let line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.contains('/'))
+        .unwrap_or("");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in line.split(':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let dir = PathBuf::from(entry);
+        if !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// 该路径能否被 `CreateProcessW` / `exec` 直接执行。
@@ -177,6 +322,21 @@ fn is_directly_executable(path: &Path) -> bool {
     }
 }
 
+/// Home-relative install roots probed beyond PATH. Returned before the
+/// existence filter in `dedupe_existing_dirs`, so tests assert on this list
+/// instead of `candidate_executable_dirs()` (machines without the tool would
+/// otherwise drop the dir and flip the assertion).
+fn home_fallback_cli_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".cargo").join("bin"),
+        home.join(".local").join("bin"),
+        // Bun's global bin dir (`bun install -g`, omp's documented install
+        // path). The installer appends it to the user PATH, but an
+        // already-running desktop app never sees that update.
+        home.join(".bun").join("bin"),
+    ]
+}
+
 fn candidate_executable_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
@@ -185,13 +345,7 @@ fn candidate_executable_dirs() -> Vec<PathBuf> {
     }
 
     if let Some(home) = dirs::home_dir() {
-        extend_unique_dirs(
-            &mut dirs,
-            [
-                home.join(".cargo").join("bin"),
-                home.join(".local").join("bin"),
-            ],
-        );
+        extend_unique_dirs(&mut dirs, home_fallback_cli_dirs(&home));
 
         #[cfg(not(windows))]
         {
@@ -205,27 +359,19 @@ fn candidate_executable_dirs() -> Vec<PathBuf> {
             let nvm_dir = std::env::var_os("NVM_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".nvm"));
-            let nvm_versions = nvm_dir.join("versions").join("node");
-            if let Ok(entries) = std::fs::read_dir(nvm_versions) {
-                let mut node_bins = entries
-                    .flatten()
-                    .map(|entry| entry.path().join("bin"))
-                    .filter(|path| path.is_dir())
-                    .collect::<Vec<_>>();
-                node_bins.sort();
-                node_bins.reverse();
-                extend_unique_dirs(&mut dirs, node_bins);
-            }
+            extend_unique_dirs(
+                &mut dirs,
+                nvm_node_bin_dirs(&nvm_dir.join("versions").join("node")),
+            );
+
+            extend_unique_dirs(&mut dirs, extra_unix_tool_dirs(&home));
         }
 
         #[cfg(windows)]
         {
             extend_unique_dirs(
                 &mut dirs,
-                [
-                    home.join("AppData").join("Roaming").join("npm"),
-                    home.join("scoop").join("shims"),
-                ],
+                windows_user_cli_dirs(&home, std::env::var_os("GROK_HOME").as_deref()),
             );
         }
     }
@@ -265,6 +411,139 @@ fn candidate_executable_dirs() -> Vec<PathBuf> {
     );
 
     dedupe_existing_dirs(dirs)
+}
+
+#[cfg(windows)]
+fn windows_user_cli_dirs(home: &Path, grok_home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        // npm and Scoop are the two common user-level Windows CLI locations.
+        home.join("AppData").join("Roaming").join("npm"),
+        home.join("scoop").join("shims"),
+        // Grok's official installer uses ~/.grok/bin and may not update the
+        // environment inherited by an already-running desktop app.
+        home.join(".grok").join("bin"),
+        // omp.sh's PowerShell installer drops the standalone omp.exe here and
+        // only appends the directory to the persisted user PATH.
+        home.join("AppData").join("Local").join("omp"),
+        // Cursor Agent CLI installer: `%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd`
+        // （同目录还有 `agent.cmd`）。安装器不一定把该目录写入桌面 app 继承的 PATH。
+        home.join("AppData").join("Local").join("cursor-agent"),
+    ];
+    if let Some(grok_home) = grok_home {
+        let path = PathBuf::from(grok_home);
+        dirs.push(path.join("bin"));
+    }
+    dirs
+}
+
+/// 版本目录名比较（`v20.11.1` 风格），数字段按数值比。
+///
+/// 不能用字符串/PathBuf 字典序：`v9.x > v20.x`（'9' > '2'）会把"最新版"
+/// 挑成 v9，claude 装在 v20 时就找不到。非数字段退回字符串比较，缺段按 0。
+pub fn compare_version_dir_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let normalize = |name: &str| -> Vec<String> {
+        name.trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(str::to_string)
+            .collect()
+    };
+    let left = normalize(a);
+    let right = normalize(b);
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let l = left.get(index).map(String::as_str).unwrap_or("0");
+        let r = right.get(index).map(String::as_str).unwrap_or("0");
+        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
+            (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+            _ => l.cmp(r),
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// nvm 版本目录下所有 `<version>/bin`，按版本**降序**（最新在前）。
+///
+/// 参数化 versions 目录路径以便 tempdir 测试；只返回真实存在的 bin 目录。
+pub fn nvm_node_bin_dirs(nvm_versions_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(nvm_versions_dir) else {
+        return Vec::new();
+    };
+    let mut versions = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| {
+        let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        match (name_of(a), name_of(b)) {
+            (Some(an), Some(bn)) => compare_version_dir_names(&bn, &an),
+            _ => b.cmp(a),
+        }
+    });
+    versions
+        .into_iter()
+        .map(|version| version.join("bin"))
+        .filter(|bin| bin.is_dir())
+        .collect()
+}
+
+/// Unix 侧常见包管理器的安装目录（bun / pnpm / volta / asdf / fnm）。
+///
+/// 这些目录都靠 shell 配置才进 PATH，macOS GUI 环境拿不到；不做存在性
+/// 过滤（调用方各有过滤器：`dedupe_existing_dirs` / `append_sanitized_path_entry`）。
+pub fn extra_unix_tool_dirs(home: &Path) -> Vec<PathBuf> {
+    extra_unix_tool_dirs_with(
+        home,
+        std::env::var_os("PNPM_HOME").map(PathBuf::from),
+        std::env::var_os("FNM_DIR").map(PathBuf::from),
+    )
+}
+
+fn extra_unix_tool_dirs_with(
+    home: &Path,
+    pnpm_home: Option<PathBuf>,
+    fnm_dir: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        home.join(".bun").join("bin"),
+        home.join("Library").join("pnpm"),
+        home.join(".volta").join("bin"),
+        home.join(".asdf").join("shims"),
+    ];
+    if let Some(pnpm) = pnpm_home {
+        dirs.push(pnpm);
+    }
+    let fnm = fnm_dir.unwrap_or_else(|| home.join(".local").join("share").join("fnm"));
+    // fnm 的 node 实体在 node-versions/*/installation/bin，aliases/default 是稳定入口
+    dirs.push(fnm.join("aliases").join("default").join("bin"));
+    dirs.push(fnm);
+    dirs
+}
+
+/// login shell 解析：`$SHELL` 非空用之，缺失时按平台回落。
+///
+/// macOS 10.15+ 默认 shell 是 zsh——回落 `/bin/sh` 的话 `-ilc` 不读
+/// `~/.zprofile`/`~/.zshrc`，PATH 抓取等于白跑。
+pub fn resolve_login_shell() -> String {
+    login_shell_from(std::env::var("SHELL").ok().as_deref())
+}
+
+fn login_shell_from(env_shell: Option<&str>) -> String {
+    if let Some(shell) = env_shell {
+        if !shell.trim().is_empty() {
+            return shell.to_string();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/bin/zsh").exists() {
+            return "/bin/zsh".to_string();
+        }
+    }
+    "/bin/sh".to_string()
 }
 
 fn extend_unique_dirs<I>(dirs: &mut Vec<PathBuf>, incoming: I)
@@ -365,6 +644,20 @@ fn find_executable_in_dirs(
 
 // ============ Trait ============
 
+/// Ways a CLI can receive a CC-Panes Skill without coupling it to another CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillDeliveryMode {
+    /// A CLI-native command file, such as Claude's `.claude/commands` entries.
+    NativeCommand,
+    /// A CLI-native SKILL.md directory entry.
+    NativeSkill,
+    /// Pi's Agent Skills directory (`~/.pi/agent/skills`).
+    PiSkill,
+    /// Instructions appended to the launch session's system prompt.
+    SessionPrompt,
+}
+
 /// CLI 工具适配器 trait
 ///
 /// 每个 CLI 工具（Claude Code、Codex、Kilo 等）实现此 trait，
@@ -375,6 +668,23 @@ pub trait CliToolAdapter: Send + Sync {
 
     /// 能力声明（前端据此决定 UI 展示）
     fn capabilities(&self) -> &CliToolCapabilities;
+
+    /// Structured permission-decision transport supported by this CLI.
+    ///
+    /// `None` is intentionally fail-closed: callers must never infer support
+    /// from a generic notification or pre-tool hook.
+    fn permission_request_capability(&self) -> Option<PermissionRequestCapability> {
+        None
+    }
+
+    /// Validate and normalize a native permission request before it reaches
+    /// privileged queue logic. Unsupported adapters reject every payload.
+    fn validate_permission_request(
+        &self,
+        _payload: &serde_json::Value,
+    ) -> std::result::Result<StructuredPermissionRequest, PermissionRequestValidationError> {
+        Err(PermissionRequestValidationError::UnsupportedCli)
+    }
 
     /// 构建启动命令（核心方法，含 MCP 注入逻辑）
     fn build_command(&self, ctx: &CliAdapterContext) -> Result<CliCommandResult>;
@@ -387,6 +697,36 @@ pub trait CliToolAdapter: Send + Sync {
     /// 用户全局技能目录。None = 不支持技能注入
     fn global_skills_dir(&self) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// Supported ways to deliver a portable CC-Panes Skill to this CLI.
+    ///
+    /// Adapters inherit this conservative mapping from their existing directory
+    /// and prompt capabilities, while retaining the option to override it for
+    /// a CLI with a more specialized Skill format.
+    fn skill_delivery_modes(&self) -> Vec<SkillDeliveryMode> {
+        let mut modes = Vec::new();
+        if self.global_commands_dir().is_some() {
+            modes.push(SkillDeliveryMode::NativeCommand);
+        }
+        if self.global_skills_dir().is_some() {
+            modes.push(SkillDeliveryMode::NativeSkill);
+        }
+        if self.capabilities().supports_system_prompt {
+            modes.push(SkillDeliveryMode::SessionPrompt);
+        }
+        modes
+    }
+
+    /// Whether a session can persist a durable TaskBinding result.
+    ///
+    /// Hook-only lifecycle notifications (for example OpenCode's
+    /// `session.idle`) update live state but do not carry a completion summary;
+    /// durable result reporting still requires the ccpanes MCP surface. An
+    /// adapter with a different native result channel can override this method
+    /// without changing the dispatch protocol.
+    fn can_report_task_result(&self) -> bool {
+        self.capabilities().supports_mcp
     }
 
     /// 项目级 hooks 定义。默认不支持
@@ -503,10 +843,84 @@ pub struct CliToolCapabilities {
     /// 使 resume id 在启动前即确定，无需事后捕获
     #[serde(default)]
     pub supports_issued_session_id: bool,
+    /// Supports Pi-style JSONL RPC transport (`--mode rpc`).
+    #[serde(default)]
+    pub supports_rpc: bool,
+    /// Emits a structured result channel that can be persisted by CC-Panes.
+    #[serde(default)]
+    pub supports_structured_result: bool,
+    /// Supports the CLI's explicit approval/bypass switch for YOLO mode.
+    #[serde(default)]
+    pub supports_yolo: bool,
+    /// 允许被 MCP `launch_task` 编排启动。
+    ///
+    /// **默认 false 是有意的**：编排启动链路（prompt 注入、leader/worker 反馈、
+    /// resume 绑定）需要逐个 CLI 实机验证过才放行。此前这份白名单硬编码在
+    /// `orchestrator_service::parse_launch_cli_tool` 里，新增 CLI 必须记得回去改；
+    /// 现在改为由 adapter 自己声明——验证过再置 true。
+    #[serde(default)]
+    pub supports_orchestrated_launch: bool,
+    /// 消费 `adapterOptions.effort`（映射到该 CLI 的思考预算/推理档位）
+    ///
+    /// 以下三个 per-launch 能力位存在的理由：启动器的 chips 是**通用 UI**，对所有 CLI
+    /// 一律可点。但每个 adapter 的 `build_command` 只消费自己支持的键——不支持的键被
+    /// **静默丢弃**，用户选了 effort=high 却毫无效果且无任何提示。声明出来让前端置灰，
+    /// 是把「这个 CLI 做不到」从隐性变成显性。
+    ///
+    /// **默认 false 是有意的**（同 `supports_orchestrated_launch` 的理由）：新接入的
+    /// adapter 若不显式声明，UI 宁可置灰也不要撒谎说能用。
+    #[serde(default)]
+    pub supports_effort_option: bool,
+    /// 消费 `adapterOptions.verbose`（映射到该 CLI 的详细输出 flag）
+    #[serde(default)]
+    pub supports_verbose_option: bool,
+    /// 消费 `adapterOptions.maxTurns`（映射到该 CLI 的最大轮数 flag）
+    #[serde(default)]
+    pub supports_max_turns_option: bool,
     /// 兼容的 Provider 类型列表
     #[serde(default)]
     pub compatible_provider_types: Vec<String>,
 }
+
+/// Native synchronous permission-decision capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionRequestCapability {
+    /// Claude Code's synchronous `PermissionRequest` hook.
+    ClaudeSynchronousHook,
+}
+
+/// Security-relevant subset of a validated native permission request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructuredPermissionRequest {
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+}
+
+/// Fail-closed reasons returned at the adapter boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionRequestValidationError {
+    UnsupportedCli,
+    UnsupportedEvent,
+    MissingToolUseId,
+    MissingToolName,
+    InvalidToolInput,
+}
+
+impl std::fmt::Display for PermissionRequestValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedCli => "CLI does not support structured permission requests",
+            Self::UnsupportedEvent => "hook event is not PermissionRequest",
+            Self::MissingToolUseId => "tool_use_id is missing or invalid",
+            Self::MissingToolName => "tool_name is missing or invalid",
+            Self::InvalidToolInput => "tool_input must be a JSON object",
+        })
+    }
+}
+
+impl std::error::Error for PermissionRequestValidationError {}
 
 /// 项目级 hook 定义
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -570,7 +984,19 @@ pub struct CliAdapterContext {
     /// 通过 per-launch override 显式 disabled，避免运行配置筛选后仍继承用户全局 MCP。
     #[allow(dead_code)]
     pub disable_unlisted_mcp_servers: bool,
+    /// 本次会话要挂载的 CC-Panes 内置 skill 根目录（通常是
+    /// `<data_dir>/skills/builtin`）。**按会话挂载，绝不写用户的 CLI Home**：
+    /// - Claude：每个路径转成一个 `--plugin-dir`
+    /// - Codex：合并进 `-c skills.config=[...]` 启动期覆盖
+    ///
+    /// 为空表示本次不挂载任何内置 skill（`LaunchProfileSkillMode::Disabled`），
+    /// 此时各 adapter 必须**完全不碰**用户的 skill 配置。
+    pub skill_mount_paths: Vec<String>,
 }
+
+/// Internal adapter option carrying the resolved managed Provider environment.
+/// The value may contain credentials and must never be logged or forwarded to CLI arguments.
+pub const MANAGED_PROVIDER_ENV_OPTION: &str = "__ccpanesProviderEnv";
 
 impl CliAdapterContext {
     pub fn model_id(&self) -> Option<&str> {
@@ -579,6 +1005,18 @@ impl CliAdapterContext {
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+
+    /// Provider 模型配置的 `contextSize` 字符串（`"1m"` / `"200k"` / `"500k"` 等）。
+    /// 配合 `__ccpanesModelId` 一起用于 claude.rs managed_settings 拼 `[<size>]` 后缀。
+    /// 空 / `"200k"`（默认）/ `"custom"` 都不拼后缀——与 ccpanel `apply_context_size_suffix` 对齐。
+    pub fn context_size(&self) -> Option<String> {
+        self.adapter_options
+            .get("__ccpanesContextSize")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     }
 
     pub fn command_override(&self) -> Option<&str> {
@@ -641,6 +1079,33 @@ impl CliAdapterContext {
                 .into_owned()
         };
         Ok(rewrite_windows_npm_shim(command, args))
+    }
+
+    /// 按优先级解析可执行名：用户 override 永远优先；否则依次尝试
+    /// `executables`，第一个能解析的胜出。用于 `cursor-agent` → `agent` 这类
+    /// 同 CLI 多入口。
+    pub fn resolve_launch_first_of(
+        &self,
+        executables: &[&str],
+        args: Vec<String>,
+    ) -> Result<(String, Vec<String>)> {
+        if let Some(command) = self.resolved_override() {
+            return Ok(rewrite_windows_npm_shim(command, args));
+        }
+        let mut last_err: Option<anyhow::Error> = None;
+        for name in executables {
+            match resolve_executable(name) {
+                Ok(path) => {
+                    return Ok(rewrite_windows_npm_shim(
+                        path.to_string_lossy().into_owned(),
+                        args,
+                    ));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("CLI not found; tried: {}", executables.join(", "))))
     }
 }
 
@@ -1123,6 +1588,171 @@ mod redact_tests {
     }
 }
 
+#[cfg(test)]
+mod path_resolution_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn version_compare_is_numeric_not_lexicographic() {
+        assert_eq!(
+            compare_version_dir_names("v9.0.0", "v20.11.1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_version_dir_names("v20.9.0", "v20.11.1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_version_dir_names("v20.11.1", "v20.11.1"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_version_dir_names("18.0.0", "v9.9.9"),
+            Ordering::Greater
+        );
+        // 缺段按 0
+        assert_eq!(compare_version_dir_names("v20", "v20.0.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn version_compare_tolerates_non_numeric_names() {
+        // 畸形目录名不 panic，且有稳定序（非数字段退回字符串比较）
+        assert_eq!(
+            compare_version_dir_names("system", "system"),
+            Ordering::Equal
+        );
+        let _ = compare_version_dir_names("system", "v20.11.1");
+        let _ = compare_version_dir_names("v20.beta.1", "v20.0.1");
+    }
+
+    #[test]
+    fn nvm_bin_dirs_sorted_semver_descending_and_filtered() {
+        let versions = tempfile::tempdir().expect("versions dir");
+        for name in ["v9.0.0", "v20.11.1", "v20.9.0"] {
+            std::fs::create_dir_all(versions.path().join(name).join("bin")).expect("bin dir");
+        }
+        // 无 bin 子目录的版本要被过滤
+        std::fs::create_dir_all(versions.path().join("v1.0.0")).expect("binless version");
+
+        let bins = nvm_node_bin_dirs(versions.path());
+
+        let names: Vec<_> = bins
+            .iter()
+            .map(|bin| {
+                bin.parent()
+                    .and_then(|p| p.file_name())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["v20.11.1", "v20.9.0", "v9.0.0"]);
+    }
+
+    #[test]
+    fn nvm_bin_dirs_missing_root_returns_empty() {
+        assert!(nvm_node_bin_dirs(Path::new("/definitely/not/here")).is_empty());
+    }
+
+    #[test]
+    fn extra_unix_tool_dirs_cover_common_package_managers() {
+        let home = Path::new("/home/tester");
+        let dirs = extra_unix_tool_dirs_with(home, None, None);
+        for expected in [
+            "/home/tester/.bun/bin",
+            "/home/tester/Library/pnpm",
+            "/home/tester/.volta/bin",
+            "/home/tester/.asdf/shims",
+        ] {
+            assert!(
+                dirs.iter().any(|d| d == Path::new(expected)),
+                "missing {expected} in {dirs:?}"
+            );
+        }
+        // fnm 默认位置 + aliases/default/bin 稳定入口
+        assert!(dirs
+            .iter()
+            .any(|d| d.ends_with(Path::new("fnm/aliases/default/bin"))
+                || d.ends_with(Path::new("fnm\\aliases\\default\\bin"))));
+    }
+
+    #[test]
+    fn extra_unix_tool_dirs_honor_env_overrides() {
+        let home = Path::new("/home/tester");
+        let dirs = extra_unix_tool_dirs_with(
+            home,
+            Some(PathBuf::from("/custom/pnpm")),
+            Some(PathBuf::from("/custom/fnm")),
+        );
+        assert!(dirs.iter().any(|d| d == Path::new("/custom/pnpm")));
+        assert!(dirs.iter().any(|d| d == Path::new("/custom/fnm")));
+        assert!(dirs
+            .iter()
+            .any(|d| d.starts_with("/custom/fnm") && d.ends_with("bin")));
+    }
+
+    #[test]
+    fn split_path_dirs_takes_last_pathlike_line_and_dedupes() {
+        // login shell 的招呼语/会话恢复提示要被跳过，取最后的 PATH 行
+        let raw = "Restored session: Wed Aug 6\nWelcome!\n/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin\n";
+        let dirs = split_path_dirs(raw);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+        assert!(split_path_dirs("").is_empty());
+        assert!(split_path_dirs("banner only\n").is_empty());
+    }
+
+    #[test]
+    fn login_shell_prefers_env_then_platform_default() {
+        assert_eq!(
+            login_shell_from(Some("/usr/local/bin/fish")),
+            "/usr/local/bin/fish"
+        );
+        let fallback = login_shell_from(None);
+        let fallback_empty = login_shell_from(Some(""));
+        let fallback_blank = login_shell_from(Some("   "));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(fallback, "/bin/zsh");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(fallback, "/bin/sh");
+        }
+        assert_eq!(fallback_empty, fallback);
+        assert_eq!(fallback_blank, fallback);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_user_cli_dirs_include_grok_default_and_override() {
+        let home = Path::new(r"C:\Users\tester");
+        let dirs = windows_user_cli_dirs(home, Some(std::ffi::OsStr::new(r"D:\Tools\grok")));
+
+        assert!(dirs.contains(&home.join(".grok").join("bin")));
+        assert!(dirs.contains(&PathBuf::from(r"D:\Tools\grok\bin")));
+        assert!(dirs.contains(&home.join("AppData").join("Roaming").join("npm")));
+        // omp 的两个官方安装落点都要能被运行中的应用探测到。
+        assert!(dirs.contains(&home.join("AppData").join("Local").join("omp")));
+    }
+
+    #[test]
+    fn candidate_dirs_probe_bun_global_bin_without_path() {
+        // bun 安装器只写用户 PATH；已经启动的桌面应用看不到更新，
+        // 所以 ~/.bun/bin 必须独立于 PATH 兜底探测。断言用 existence
+        // 过滤前的清单：CI 机器没装 bun，目录不存在属正常。
+        let home = dirs::home_dir().expect("home directory");
+        assert!(home_fallback_cli_dirs(&home).contains(&home.join(".bun").join("bin")));
+    }
+}
+
 // ============ Registry ============
 
 /// CLI 工具注册表
@@ -1149,6 +1779,8 @@ impl CliToolRegistry {
         registry.register(Arc::new(OpenCodeAdapter::new()));
         registry.register(Arc::new(CursorAdapter::new()));
         registry.register(Arc::new(GrokAdapter::new()));
+        registry.register(Arc::new(PiAdapter::new()));
+        registry.register(Arc::new(OmpAdapter::new()));
         registry
     }
 
@@ -1248,7 +1880,64 @@ mod registry_tests {
         );
         assert_eq!(
             windows,
+            r#"if exist "C:\Program Files\CC-Panes\cc-panes-cli-hook.exe" "C:\Program Files\CC-Panes\cc-panes-cli-hook.exe" session-end"#
+        );
+        assert!(is_guarded_hook_command(&windows));
+        assert!(!is_guarded_hook_command(
             r#"cmd.exe /D /C if exist "C:\Program Files\CC-Panes\cc-panes-cli-hook.exe" "C:\Program Files\CC-Panes\cc-panes-cli-hook.exe" session-end"#
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hook_command_passes_json_stdin_without_nested_shell() {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let probe = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("findstr.exe");
+        assert!(
+            probe.is_file(),
+            "test probe is missing: {}",
+            probe.display()
+        );
+
+        let command = build_guarded_hook_command(&probe, "session_id", HookCommandShell::Windows);
+        assert!(
+            !command.starts_with("cmd.exe "),
+            "hook must not add a nested shell"
+        );
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/S", "/C"])
+            .raw_arg(&command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"session_id\":\"stdin-check\"}\r\n")
+            .unwrap();
+
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "hook command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            r#"{"session_id":"stdin-check"}"#,
+            "command={command:?} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
@@ -1273,6 +1962,7 @@ mod registry_tests {
             shared_mcp_urls: HashMap::new(),
             allowed_mcp_server_ids: Vec::new(),
             disable_unlisted_mcp_servers: false,
+            skill_mount_paths: Vec::new(),
         }
     }
 
@@ -1287,10 +1977,48 @@ mod registry_tests {
 
         assert_eq!(
             ids,
-            vec!["claude", "codex", "gemini", "kimi", "glm", "opencode", "cursor", "grok"]
+            vec![
+                "claude", "codex", "gemini", "kimi", "glm", "opencode", "cursor", "grok", "pi",
+                "omp"
+            ]
         );
         assert!(registry.get("claude").is_some());
         assert!(registry.get("codex").is_some());
+        assert!(registry.get("opencode").unwrap().can_report_task_result());
+        assert!(!registry.get("gemini").unwrap().can_report_task_result());
+        assert!(registry.get("pi").unwrap().can_report_task_result());
+        // omp shares Pi's CLI surface but not its structured RPC wiring yet.
+        assert!(!registry.get("omp").unwrap().can_report_task_result());
+    }
+
+    #[test]
+    fn builtin_adapters_derive_portable_skill_delivery_modes() {
+        let registry = CliToolRegistry::with_builtin_adapters();
+
+        assert_eq!(
+            registry.get("claude").unwrap().skill_delivery_modes(),
+            vec![
+                SkillDeliveryMode::NativeCommand,
+                SkillDeliveryMode::NativeSkill,
+                SkillDeliveryMode::SessionPrompt,
+            ]
+        );
+        assert_eq!(
+            registry.get("codex").unwrap().skill_delivery_modes(),
+            vec![
+                SkillDeliveryMode::NativeSkill,
+                SkillDeliveryMode::SessionPrompt
+            ]
+        );
+        assert_eq!(
+            registry.get("opencode").unwrap().skill_delivery_modes(),
+            vec![SkillDeliveryMode::SessionPrompt]
+        );
+        assert!(registry
+            .get("gemini")
+            .unwrap()
+            .skill_delivery_modes()
+            .is_empty());
     }
 
     #[test]
@@ -1666,6 +2394,94 @@ impl NativeHookBinding {
             timeout_secs,
             async_mode: false,
             extra: serde_json::Value::Null,
+        }
+    }
+}
+
+#[cfg(test)]
+mod unattended_tests {
+    use super::*;
+
+    fn valid_claude_permission_request() -> serde_json::Value {
+        serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "session_id": "claude-session",
+            "tool_use_id": "toolu_01H",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+            "permission_suggestions": []
+        })
+    }
+
+    #[test]
+    fn unattended_claude_capability_accepts_only_structured_permission_requests() {
+        let adapter = ClaudeAdapter::new();
+
+        assert_eq!(
+            adapter.permission_request_capability(),
+            Some(PermissionRequestCapability::ClaudeSynchronousHook)
+        );
+        let request = adapter
+            .validate_permission_request(&valid_claude_permission_request())
+            .expect("valid PermissionRequest");
+        assert_eq!(request.tool_use_id, "toolu_01H");
+        assert_eq!(request.tool_name, "Bash");
+        assert_eq!(
+            request.tool_input,
+            serde_json::json!({ "command": "cargo test" })
+        );
+    }
+
+    #[test]
+    fn unattended_claude_rejects_missing_id_notification_and_elicitation() {
+        let adapter = ClaudeAdapter::new();
+
+        let mut missing_id = valid_claude_permission_request();
+        missing_id.as_object_mut().unwrap().remove("tool_use_id");
+        assert_eq!(
+            adapter.validate_permission_request(&missing_id),
+            Err(PermissionRequestValidationError::MissingToolUseId)
+        );
+
+        for event in ["Notification", "Elicitation"] {
+            let mut payload = valid_claude_permission_request();
+            payload["hook_event_name"] = serde_json::json!(event);
+            assert_eq!(
+                adapter.validate_permission_request(&payload),
+                Err(PermissionRequestValidationError::UnsupportedEvent)
+            );
+        }
+
+        let mut missing_name = valid_claude_permission_request();
+        missing_name.as_object_mut().unwrap().remove("tool_name");
+        assert_eq!(
+            adapter.validate_permission_request(&missing_name),
+            Err(PermissionRequestValidationError::MissingToolName)
+        );
+
+        let mut invalid_input = valid_claude_permission_request();
+        invalid_input["tool_input"] = serde_json::Value::Null;
+        assert_eq!(
+            adapter.validate_permission_request(&invalid_input),
+            Err(PermissionRequestValidationError::InvalidToolInput)
+        );
+    }
+
+    #[test]
+    fn unattended_non_claude_adapters_fail_closed() {
+        let payload = valid_claude_permission_request();
+        let adapters: Vec<Box<dyn CliToolAdapter>> = vec![
+            Box::new(CodexAdapter::new()),
+            Box::new(GrokAdapter::new()),
+            Box::new(OpenCodeAdapter::new()),
+        ];
+
+        for adapter in adapters {
+            assert_eq!(adapter.permission_request_capability(), None);
+            assert_eq!(
+                adapter.validate_permission_request(&payload),
+                Err(PermissionRequestValidationError::UnsupportedCli)
+            );
         }
     }
 }

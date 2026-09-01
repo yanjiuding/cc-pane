@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { emitTo } from "@tauri-apps/api/event";
 import { Settings, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { SegmentedTabs } from "@/components/ui/segmented";
 import {
   Dialog,
   DialogContent,
@@ -14,6 +15,9 @@ import {
 import { isTauriRuntime } from "@/services/runtime";
 import { useSettingsStore } from "@/stores";
 import { useCCChanStore } from "@/stores/useCCChanStore";
+import { useBrowserWebviewOverlayStore } from "@/stores/useBrowserWebviewOverlayStore";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import UnsavedChangesDialog from "@/components/providers/UnsavedChangesDialog";
 import SettingsPaneContent from "./settings/SettingsPaneContent";
 import SettingsSearchBox from "./settings/SettingsSearchBox";
 import {
@@ -28,7 +32,11 @@ import {
 } from "./settings/settingsDraft";
 import {
   getSettingsPane,
+  getSettingsPageForPane,
+  getSettingsPanesForPage,
+  getVisibleSettingsPages,
   getVisibleSettingsPanes,
+  type SettingsPageId,
   type SettingsPaneId,
 } from "./settings/settingsRegistry";
 import {
@@ -42,11 +50,20 @@ interface SettingsPanelProps {
   onOpenChange: (open: boolean) => void;
 }
 
+const SETTINGS_WEBVIEW_BLOCKER_ID = "settings-panel";
+
+const SETTINGS_LAYOUT_STYLE = {
+  "--settings-sidebar-width": "clamp(10rem, 18cqw, 18rem)",
+  "--settings-content-gutter": "clamp(1rem, 2cqw, 2rem)",
+  "--settings-chrome-gutter": "clamp(0.75rem, 1cqw, 1rem)",
+} as CSSProperties;
+
 export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps) {
   const { t } = useTranslation("settings");
   const settings = useSettingsStore((state) => state.settings);
   const saveSettings = useSettingsStore((state) => state.saveSettings);
   const getDefaults = useSettingsStore((state) => state.getDefaults);
+  const setBrowserWebviewBlocked = useBrowserWebviewOverlayStore((state) => state.setBlocked);
   const [draft, setDraft] = useState<SettingsDraft>(() => createSettingsDraft(getDefaults()));
   const [activePaneId, setActivePaneId] = useState<SettingsPaneId>("general");
   const [searchQuery, setSearchQuery] = useState("");
@@ -55,14 +72,28 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [resetArmed, setResetArmed] = useState(false);
   const dirtyRef = useRef(false);
+  const [providerDirty, setProviderDirty] = useState(false);
+  const providerDiscardGuard = useUnsavedChangesGuard(providerDirty, () => setProviderDirty(false));
+  const requestProviderNavigation = providerDiscardGuard.request;
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPaneByPageRef = useRef<Partial<Record<SettingsPageId, SettingsPaneId>>>({
+    general: "general",
+  });
+
+  useEffect(() => {
+    setBrowserWebviewBlocked(SETTINGS_WEBVIEW_BLOCKER_ID, open);
+    return () => setBrowserWebviewBlocked(SETTINGS_WEBVIEW_BLOCKER_ID, false);
+  }, [open, setBrowserWebviewBlocked]);
 
   const panes = useMemo(() => getVisibleSettingsPanes({
     isMac: navigator.platform.toUpperCase().includes("MAC"),
     isTauri: isTauriRuntime(),
   }), []);
+  const pages = useMemo(() => getVisibleSettingsPages(panes), [panes]);
   const activePane = getSettingsPane(activePaneId);
+  const activePage = getSettingsPageForPane(activePaneId);
+  const activePagePanes = getSettingsPanesForPage(activePage.id, panes);
   const resettableKeys = SECTION_DRAFT_KEYS[activePaneId];
   const translate = (key: string) => t(key as never);
   const searchResults = useMemo(
@@ -78,8 +109,16 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
   ), [activePaneId, searchResults]);
 
   useEffect(() => {
-    if (!open) return;
+    lastPaneByPageRef.current[activePage.id] = activePaneId;
+  }, [activePage.id, activePaneId]);
+
+  useEffect(() => {
+    if (!open) {
+      setProviderDirty(false);
+      return;
+    }
     dirtyRef.current = false;
+    setProviderDirty(false);
     setLastSavedAt(null);
     setResetArmed(false);
   }, [open]);
@@ -102,24 +141,29 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
     }
     const first = searchResults[0];
     if (!first) return;
-    setActivePaneId(first.paneId);
-    setHighlightedSectionId(first.targetSectionId);
-    scrollToSettingsSection(first.targetSectionId);
-  }, [appliedQuery, searchResults]);
+    requestProviderNavigation(() => {
+      setActivePaneId(first.paneId);
+      setHighlightedSectionId(first.targetSectionId);
+      scrollToSettingsSection(first.targetSectionId);
+    });
+  }, [appliedQuery, requestProviderNavigation, searchResults]);
 
   useEffect(() => {
     const handleNavigate = (event: Event) => {
       const target = (event as CustomEvent<SettingsNavigationTarget>).detail;
-      setActivePaneId(target.paneId);
-      setSearchQuery("");
-      setAppliedQuery("");
-      const sectionId = target.targetSectionId ?? `${target.paneId}-root`;
-      setHighlightedSectionId(sectionId);
-      scrollToSettingsSection(sectionId);
+      if (!panes.some((pane) => pane.id === target.paneId)) return;
+      requestProviderNavigation(() => {
+        setActivePaneId(target.paneId);
+        setSearchQuery("");
+        setAppliedQuery("");
+        const sectionId = target.targetSectionId ?? `${target.paneId}-root`;
+        setHighlightedSectionId(sectionId);
+        scrollToSettingsSection(sectionId);
+      });
     };
     window.addEventListener(SETTINGS_NAVIGATE_EVENT, handleNavigate);
     return () => window.removeEventListener(SETTINGS_NAVIGATE_EVENT, handleNavigate);
-  }, []);
+  }, [panes, requestProviderNavigation]);
 
   function updateDraft(next: SettingsDraft) {
     dirtyRef.current = true;
@@ -165,7 +209,7 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft, open]);
 
-  function handleClose(nextOpen: boolean) {
+  function closeNow(nextOpen: boolean) {
     if (!nextOpen && saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -174,7 +218,15 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
     onOpenChange(nextOpen);
   }
 
-  function handleSelectPane(paneId: SettingsPaneId) {
+  function handleClose(nextOpen: boolean) {
+    if (!nextOpen) {
+      requestProviderNavigation(() => closeNow(false));
+      return;
+    }
+    closeNow(nextOpen);
+  }
+
+  function selectPaneNow(paneId: SettingsPaneId) {
     setActivePaneId(paneId);
     setSearchQuery("");
     setAppliedQuery("");
@@ -182,10 +234,24 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
     setResetArmed(false);
   }
 
+  function handleSelectPane(paneId: SettingsPaneId) {
+    if (paneId === activePaneId) return;
+    requestProviderNavigation(() => selectPaneNow(paneId));
+  }
+
+  function handleSelectPage(pageId: SettingsPageId) {
+    const pagePanes = getSettingsPanesForPage(pageId, panes);
+    const rememberedPaneId = lastPaneByPageRef.current[pageId];
+    const nextPane = pagePanes.find((pane) => pane.id === rememberedPaneId) ?? pagePanes[0];
+    if (nextPane) handleSelectPane(nextPane.id);
+  }
+
   function handleSelectSearchResult(result: SettingsSearchResult) {
-    setActivePaneId(result.paneId);
-    setHighlightedSectionId(result.targetSectionId);
-    scrollToSettingsSection(result.targetSectionId);
+    requestProviderNavigation(() => {
+      setActivePaneId(result.paneId);
+      setHighlightedSectionId(result.targetSectionId);
+      scrollToSettingsSection(result.targetSectionId);
+    });
   }
 
   function handleResetSection() {
@@ -208,63 +274,103 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
   }
 
   return (
+    <>
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent
+        data-testid="settings-dialog"
         showCloseButton={false}
-        className="!fixed !inset-0 !left-0 !top-0 flex !h-screen !max-h-none !w-screen !max-w-none !translate-x-0 !translate-y-0 flex-col !gap-0 overflow-hidden !rounded-none !border-0 !p-0 !shadow-none data-[state=closed]:!zoom-out-100 data-[state=open]:!zoom-in-100"
-        style={{ background: "var(--app-content)" }}
+        resizable
+        className="shape-panel !flex flex-col !gap-0 overflow-hidden !rounded-lg !p-0 shadow-2xl"
+        style={{
+          ...SETTINGS_LAYOUT_STYLE,
+          width: "88vw",
+          height: "82vh",
+          maxWidth: "calc(100vw - 2rem)",
+          maxHeight: "calc(100vh - 2rem)",
+          background: "var(--app-content)",
+          containerType: "inline-size",
+        }}
       >
-        <DialogHeader className="flex h-[52px] shrink-0 flex-row items-center gap-3 border-b border-[var(--app-border)] bg-[var(--app-panel-bg)] px-6 space-y-0">
-          <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-md bg-[var(--app-active-bg)] text-[var(--app-accent)]">
-            <Settings size={16} />
-          </span>
-          <DialogTitle className="text-[15px] font-semibold">{t("title")}</DialogTitle>
-          <DialogDescription className="sr-only">{t("panelDescription")}</DialogDescription>
-          <SettingsSearchBox
-            query={searchQuery}
-            results={searchResults}
-            onQueryChange={setSearchQuery}
-            onSelect={handleSelectSearchResult}
-          />
+        <DialogHeader
+          data-testid="settings-dialog-header"
+          className="shape-chrome grid h-12 shrink-0 items-center gap-0 space-y-0 border-b border-[var(--app-border)] bg-[var(--app-panel-bg)] px-[var(--settings-chrome-gutter)]"
+          style={{
+            gridTemplateColumns: "calc(var(--settings-sidebar-width) + var(--settings-content-gutter) - var(--settings-chrome-gutter)) minmax(0, 1fr) auto",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span aria-hidden="true" className="hidden size-7 shrink-0 items-center justify-center rounded bg-[var(--app-active-bg)] text-[var(--app-accent)] sm:flex">
+              <Settings size={16} />
+            </span>
+            <DialogTitle className="hidden truncate text-[14px] font-semibold sm:block">{t("title")}</DialogTitle>
+            <DialogDescription className="sr-only">{t("panelDescription")}</DialogDescription>
+          </div>
+          <div className="min-w-0 overflow-x-auto">
+            {activePagePanes.length > 1 && (
+              <div className="flex min-w-max justify-start">
+                <SegmentedTabs<SettingsPaneId>
+                  value={activePaneId}
+                  onValueChange={handleSelectPane}
+                  items={activePagePanes.map((pane) => ({
+                    value: pane.id,
+                    label: t(pane.titleKey),
+                  }))}
+                  size="md"
+                  className="min-w-max rounded-md"
+                  aria-label={t("paneNavigation")}
+                />
+              </div>
+            )}
+          </div>
           <button
             type="button"
             aria-label={t("close", { ns: "common" })}
             onClick={() => handleClose(false)}
-            className="ml-auto flex size-8 items-center justify-center rounded-md text-[var(--app-text-secondary)] transition-colors hover:bg-[var(--app-hover)] hover:text-[var(--app-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-accent)]"
+            className="shape-control ml-2 flex size-8 items-center justify-center rounded-md text-[var(--app-text-secondary)] transition-colors hover:bg-[var(--app-hover)] hover:text-[var(--app-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-accent)]"
           >
             <X aria-hidden="true" size={16} />
           </button>
         </DialogHeader>
 
-        <div className="flex flex-1 overflow-hidden">
-          <SettingsSidebar panes={panes} activePaneId={activePaneId} onSelect={handleSelectPane} />
-          <main className={activePane.layout === "wide" ? "min-w-0 flex-1 overflow-hidden" : "flex-1 overflow-y-auto"}>
-            <div className={activePane.layout === "wide" ? "h-full" : "mx-auto w-full max-w-[800px] px-8 py-7"}>
-              {activePane.layout !== "wide" && (
-                <div className="mb-5 flex items-center gap-2.5">
-                  <activePane.icon aria-hidden="true" size={18} className="text-[var(--app-text-secondary)]" />
-                  <div className="min-w-0">
-                    <h1 className="text-[18px] font-semibold text-[var(--app-text-primary)]">{t(activePane.titleKey)}</h1>
-                    {activePane.descriptionKey && (
-                      <p className="mt-1 text-[12px] text-[var(--app-text-tertiary)]">
-                        {t(activePane.descriptionKey)}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-              <SettingsSearchProvider value={{
-                query: appliedQuery,
-                matchedSectionIds,
-                highlightedSectionId,
-              }}>
-                <SettingsPaneContent paneId={activePaneId} draft={draft} updateDraft={updateDraft} />
-              </SettingsSearchProvider>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <SettingsSidebar
+            pages={pages}
+            activePageId={activePage.id}
+            onSelect={handleSelectPage}
+            searchSlot={(
+              <SettingsSearchBox
+                query={searchQuery}
+                results={searchResults}
+                onQueryChange={setSearchQuery}
+                onSelect={handleSelectSearchResult}
+              />
+            )}
+          />
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <div className={activePane.layout === "wide" ? "min-h-0 flex-1 overflow-hidden" : "min-h-0 flex-1 overflow-y-auto"}>
+              <div
+                data-testid="settings-content-container"
+                className={activePane.layout === "wide" ? "h-full min-h-0 w-full" : "w-full py-5 sm:py-6"}
+                style={{ paddingInline: "var(--settings-content-gutter)" }}
+              >
+                <SettingsSearchProvider value={{
+                  query: appliedQuery,
+                  matchedSectionIds,
+                  highlightedSectionId,
+                }}>
+                  <SettingsPaneContent
+                    paneId={activePaneId}
+                    draft={draft}
+                    updateDraft={updateDraft}
+                    onUnsavedChangesChange={setProviderDirty}
+                  />
+                </SettingsSearchProvider>
+              </div>
             </div>
           </main>
         </div>
 
-        <footer className="flex h-14 shrink-0 items-center justify-between border-t border-[var(--app-border)] bg-[var(--app-panel-bg)] px-6">
+        <footer className="shape-chrome flex h-12 shrink-0 items-center justify-between gap-3 border-t border-[var(--app-border)] bg-[var(--app-panel-bg)] px-3 sm:px-4">
           {resettableKeys ? (
             <Button
               variant="ghost"
@@ -276,7 +382,7 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
             </Button>
           ) : <span />}
           <div className="flex items-center gap-3">
-            <span className="text-xs text-[var(--app-text-tertiary)]">
+            <span className="hidden text-xs text-[var(--app-text-tertiary)] sm:inline">
               {lastSavedAt ? t("autoSaved", { time: lastSavedAt }) : t("autoSaveHint")}
             </span>
             <Button variant="secondary" size="sm" onClick={() => handleClose(false)}>
@@ -286,5 +392,11 @@ export default function SettingsPanel({ open, onOpenChange }: SettingsPanelProps
         </footer>
       </DialogContent>
     </Dialog>
+    <UnsavedChangesDialog
+      open={providerDiscardGuard.confirmOpen}
+      onCancel={providerDiscardGuard.cancel}
+      onDiscard={providerDiscardGuard.discard}
+    />
+    </>
   );
 }

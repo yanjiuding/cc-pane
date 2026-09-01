@@ -37,27 +37,35 @@ describe("module registry", () => {
     expect(MODULE_IDS).toEqual([
       "ssh",
       "orchestration",
-      "resources",
       "todo",
       "aiPanel",
       "sessionHistory",
     ]);
     expect(MODULE_REGISTRY.map((module) => module.id)).toEqual(MODULE_IDS);
-    expect(MODULE_REGISTRY).toHaveLength(6);
+    expect(MODULE_REGISTRY).toHaveLength(5);
     expect(MODULE_REGISTRY.every((module) => module.minimal === false)).toBe(true);
     expect(MODULE_REGISTRY.find((module) => module.id === "aiPanel")?.defaultPosition)
       .toBe("rightDock");
+    expect(MODULE_REGISTRY.find((module) => module.id === "orchestration")?.defaultPosition)
+      .toBe("rightDock");
   });
 
-  it("declares the existing presentation shape without moving module content", () => {
+  it("declares the presentation shape with orchestration fixed to the right dock", () => {
     expect(MODULE_REGISTRY.map(({ id, surfaces }) => [id, surfaces])).toEqual([
       ["ssh", ["activityBar", "rightDock"]],
-      ["orchestration", ["activityBar", "rightDock", "overlay"]],
-      ["resources", ["activityBar", "rightDock", "fullscreen"]],
+      ["orchestration", ["rightDock", "overlay"]],
       ["todo", ["activityBar", "rightDock", "fullscreen"]],
       ["aiPanel", ["rightDock", "dialog"]],
-      ["sessionHistory", ["rightDock", "commandPalette", "settings"]],
+      ["sessionHistory", ["activityBar", "rightDock", "commandPalette", "settings"]],
     ]);
+  });
+
+  it("lets session history reach the activity bar without moving it there by default", () => {
+    const history = MODULE_REGISTRY.find((module) => module.id === "sessionHistory");
+
+    expect(history?.surfaces).toContain("activityBar");
+    // 默认位置刻意不动：入口由用户经活动栏的 `+` 自行添加，不擅自改已有布局。
+    expect(history?.defaultPosition).toBe("rightDock");
   });
 
   it("shares one registry instance across every entry consumer", () => {
@@ -96,13 +104,26 @@ describe("module registry", () => {
 
   it("opens hidden modules through their existing views", () => {
     MODULE_REGISTRY.find((module) => module.id === "orchestration")?.open("hidden");
-    expect(useActivityBarStore.getState().orchestrationOverlayOpen).toBe(true);
-
-    MODULE_REGISTRY.find((module) => module.id === "resources")?.open("hidden");
-    expect(useActivityBarStore.getState().appViewMode).toBe("resources");
+    expect(useActivityBarStore.getState().orchestrationOverlayOpen).toBe(false);
+    expect(useRightDockStore.getState()).toMatchObject({
+      visible: true,
+      activeView: "orchestration",
+    });
 
     MODULE_REGISTRY.find((module) => module.id === "todo")?.open("hidden");
     expect(useActivityBarStore.getState().appViewMode).toBe("todo");
+  });
+
+  it("opens orchestration in the right dock and closes any existing overlay", () => {
+    useActivityBarStore.setState({ orchestrationOverlayOpen: true });
+
+    MODULE_REGISTRY.find((module) => module.id === "orchestration")?.open("rightDock");
+
+    expect(useActivityBarStore.getState().orchestrationOverlayOpen).toBe(false);
+    expect(useRightDockStore.getState()).toMatchObject({
+      visible: true,
+      activeView: "orchestration",
+    });
   });
 
   it("opens ssh in its selected host surface", () => {

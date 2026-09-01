@@ -16,7 +16,7 @@ import AppDialogs from "@/components/layout/AppDialogs";
 import RightDock from "@/components/rightdock/RightDock";
 import OrchestratorAlertBanner from "@/components/OrchestratorAlertBanner";
 import RestoreRegressionBanner from "@/components/RestoreRegressionBanner";
-import UpdateNotification from "@/components/update/UpdateNotification";
+import NotificationCenter from "@/components/notifications/NotificationCenter";
 import FeatureTips from "@/components/tips/FeatureTips";
 import { useThemeStore, useMiniModeStore, useWorkspacesStore } from "@/stores";
 import { useFollowActiveTerminalContext } from "@/hooks/useFollowActiveTerminalContext";
@@ -36,7 +36,7 @@ export default function AppShell({ onOpenTerminal, recentFilesOpen, onCloseRecen
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="app h-full flex flex-col relative z-[1]">
+      <div className="app h-full flex flex-col relative z-[1]" data-shape-surface="app-shell">
         <DarkOrbsBackground />
 
         {/* Sonner Toast */}
@@ -44,8 +44,8 @@ export default function AppShell({ onOpenTerminal, recentFilesOpen, onCloseRecen
         <OrchestratorAlertBanner />
         <RestoreRegressionBanner />
 
-        {/* 更新提示独立固定在右下角，不改变全局 toast 位置。 */}
-        <UpdateNotification />
+        {/* 统一通知中心固定在右下角（update 卡 + 通知栈 + 历史面板），不改变全局 toast 位置。 */}
+        <NotificationCenter />
         <FeatureTips />
 
         {isMiniMode ? (
@@ -56,7 +56,7 @@ export default function AppShell({ onOpenTerminal, recentFilesOpen, onCloseRecen
               workspaceName={selectedWorkspace()?.alias || selectedWorkspace()?.name}
             />
             {/* 主区域：ActivityBar | Sidebar/Todo | 主内容区 */}
-            <div className="flex-1 flex overflow-hidden relative z-[1]">
+            <div className="min-w-0 flex-1 flex overflow-hidden relative z-[1]">
               <ActivityBar />
               <MainViewSwitcher onOpenTerminal={onOpenTerminal} />
               <RightDock onOpenTerminal={onOpenTerminal} />

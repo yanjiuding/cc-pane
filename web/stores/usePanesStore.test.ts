@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { TERMINAL_LAYOUT_CHANGED_EVENT, usePanesStore } from "./usePanesStore";
 import { useTerminalStatusStore } from "./useTerminalStatusStore";
-import { createPanel } from "./paneTreeHelpers";
+import { createPanel } from "@/lib/paneTree";
 import {
   resetTestDataCounter,
 } from "@/test/utils/testData";
@@ -93,104 +93,6 @@ describe("usePanesStore", () => {
       const split = state.rootPane as SplitPane;
       expect(split.direction).toBe("vertical");
       expect(split.children).toHaveLength(2);
-    });
-  });
-
-  describe("closePane", () => {
-    it("关闭分屏中的一个面板后应保留单 child split 壳（幸存面板不 remount）", () => {
-      const { rootPane, splitRight } = usePanesStore.getState();
-      const originalPanelId = rootPane.id;
-      splitRight(rootPane.id);
-      const splitId = usePanesStore.getState().rootPane.id;
-
-      const panels = usePanesStore.getState().allPanels();
-      expect(panels).toHaveLength(2);
-
-      // 关闭第二个面板（新建的那个，即活动面板）
-      const activePaneId = usePanesStore.getState().activePaneId;
-      usePanesStore.getState().closePane(activePaneId);
-
-      const stateAfter = usePanesStore.getState();
-      // 不上提：split 壳保留（组件类型/key 不变），幸存 panel id 不变
-      expect(stateAfter.rootPane.type).toBe("split");
-      const shell = stateAfter.rootPane as SplitPane;
-      expect(shell.id).toBe(splitId);
-      expect(shell.children).toHaveLength(1);
-      expect(shell.children[0].id).toBe(originalPanelId);
-      expect(shell.sizes).toEqual([100]);
-      // activePaneId 应指向存活面板
-      expect(stateAfter.activePaneId).toBe(originalPanelId);
-    });
-
-    it("关闭嵌套分屏中的一个面板后应保留退化 split 壳并归一化 sizes", () => {
-      const store = usePanesStore.getState();
-      const firstPaneId = store.rootPane.id;
-      store.splitRight(firstPaneId);
-
-      const secondPaneId = usePanesStore.getState().activePaneId;
-      store.splitDown(secondPaneId);
-
-      const root = usePanesStore.getState().rootPane as SplitPane;
-      expect(root.type).toBe("split");
-
-      const nestedSplit = root.children.find((child) => child.id !== firstPaneId) as SplitPane;
-      const nestedActivePaneId = nestedSplit.children[1].id;
-
-      usePanesStore.getState().closePane(nestedActivePaneId);
-
-      const stateAfter = usePanesStore.getState();
-      expect(stateAfter.rootPane.type).toBe("split");
-      const normalizedRoot = stateAfter.rootPane as SplitPane;
-      expect(normalizedRoot.children).toHaveLength(2);
-      // 嵌套 split 退化为单 child 壳，幸存 panel 留在壳内
-      const survivedShell = normalizedRoot.children.find((child) => child.id === nestedSplit.id) as SplitPane;
-      expect(survivedShell.type).toBe("split");
-      expect(survivedShell.children).toHaveLength(1);
-      expect(survivedShell.children[0].id).toBe(secondPaneId);
-      expect(survivedShell.sizes).toEqual([100]);
-    });
-
-    it("单 child 壳上再次分屏应复用壳节点（含异方向）", () => {
-      const { rootPane, splitRight } = usePanesStore.getState();
-      const originalPanelId = rootPane.id;
-      splitRight(rootPane.id);
-      const splitId = usePanesStore.getState().rootPane.id;
-      usePanesStore.getState().closePane(usePanesStore.getState().activePaneId);
-
-      // 壳上异方向再分屏：改造壳而非再包一层
-      usePanesStore.getState().splitDown(originalPanelId);
-
-      const root = usePanesStore.getState().rootPane as SplitPane;
-      expect(root.id).toBe(splitId);
-      expect(root.direction).toBe("vertical");
-      expect(root.children).toHaveLength(2);
-      expect(root.children[0].id).toBe(originalPanelId);
-      expect(root.sizes).toEqual([50, 50]);
-    });
-
-    it("关闭根面板应重置为新空面板", () => {
-      const { rootPane, closePane } = usePanesStore.getState();
-      const originalId = rootPane.id;
-      closePane(rootPane.id);
-
-      const state = usePanesStore.getState();
-      expect(state.rootPane.type).toBe("panel");
-      expect(state.rootPane.id).not.toBe(originalId);
-    });
-
-    it("关闭面板时应保存可恢复标签到 closedTabs", () => {
-      // 先给当前面板添加一个有 projectPath 的终端标签
-      const state = usePanesStore.getState();
-      const paneId = state.rootPane.id;
-      state.addTab(paneId, { projectId: "proj-1", projectPath: "/tmp/project1" });
-
-      // 关闭面板
-      usePanesStore.getState().closePane(paneId);
-
-      const closedTabs = usePanesStore.getState().closedTabs;
-      // 默认标签没有 projectPath（空字符串），但新添加的有
-      expect(closedTabs.length).toBeGreaterThanOrEqual(1);
-      expect(closedTabs.some((t) => t.projectPath === "/tmp/project1")).toBe(true);
     });
   });
 
@@ -314,64 +216,48 @@ describe("usePanesStore", () => {
     });
   });
 
-  describe("closeTab", () => {
-    it("多 tab 面板应移除 tab 并更新 activeTabId", () => {
+  describe("legacy-daemon cold restore", () => {
+    function blockedLeaf() {
       const paneId = usePanesStore.getState().rootPane.id;
-      usePanesStore.getState().addTab(paneId, { projectId: "proj-1", projectPath: "/tmp/proj1" });
-      usePanesStore.getState().addTab(paneId, { projectId: "proj-2", projectPath: "/tmp/proj2" });
-
+      usePanesStore.getState().addTab(paneId, {
+        projectId: "proj-1",
+        projectPath: "/tmp/proj1",
+        cliTool: "claude",
+        resumeId: "resume-1",
+      });
       const pane = usePanesStore.getState().rootPane as Panel;
-      expect(pane.tabs).toHaveLength(3);
+      const tab = pane.tabs[pane.tabs.length - 1];
+      usePanesStore.setState((state) => {
+        const current = (state.rootPane as Panel).tabs.find((item) => item.id === tab.id)!;
+        const leaf = current.terminalRootPane!;
+        if (leaf.type !== "leaf") throw new Error("expected leaf");
+        leaf.restoring = true;
+        leaf.savedSessionId = "old-session";
+        leaf.restoreBlockedReason = "claims-unsupported";
+      });
+      return { tabId: tab.id, leafId: (tab.terminalRootPane as { id: string }).id };
+    }
 
-      const tabToClose = pane.tabs[1];
-      usePanesStore.getState().closeTab(paneId, tabToClose.id);
-
-      const paneAfter = usePanesStore.getState().rootPane as Panel;
-      expect(paneAfter.tabs).toHaveLength(2);
-      expect(paneAfter.tabs.find((t) => t.id === tabToClose.id)).toBeUndefined();
-    });
-
-    it("单 tab 面板应触发 closePane", () => {
-      const paneId = usePanesStore.getState().rootPane.id;
-      const tab = (usePanesStore.getState().rootPane as Panel).tabs[0];
-
-      usePanesStore.getState().closeTab(paneId, tab.id);
-
-      // closePane 对根面板会创建新面板
+    it("解除旧引用后可在成功时清除阻断，失败时完整回滚", () => {
+      const { tabId, leafId } = blockedLeaf();
       const state = usePanesStore.getState();
-      expect(state.rootPane.type).toBe("panel");
-      expect(state.rootPane.id).not.toBe(paneId);
-    });
 
-    it("pinned tab 不可关闭", () => {
-      const paneId = usePanesStore.getState().rootPane.id;
-      usePanesStore.getState().addTab(paneId, { projectId: "proj-1", projectPath: "/tmp/proj1" });
+      expect(state.beginTerminalColdRestore(tabId, leafId)).toBe("old-session");
+      let leaf = ((usePanesStore.getState().rootPane as Panel).tabs[1].terminalRootPane)!;
+      expect(leaf.type === "leaf" ? leaf.savedSessionId : "unexpected").toBeUndefined();
+      expect(leaf.type === "leaf" ? leaf.restoreBlockedReason : "unexpected").toBe("claims-unsupported");
 
-      const pane = usePanesStore.getState().rootPane as Panel;
-      const tabId = pane.tabs[0].id;
+      state.finishTerminalColdRestore(tabId, leafId, "old-session", false);
+      leaf = ((usePanesStore.getState().rootPane as Panel).tabs[1].terminalRootPane)!;
+      expect(leaf.type === "leaf" ? leaf.savedSessionId : "unexpected").toBe("old-session");
 
-      // 先 pin 该 tab
-      usePanesStore.getState().togglePinTab(paneId, tabId);
-      // 尝试关闭
-      usePanesStore.getState().closeTab(paneId, tabId);
-
-      const paneAfter = usePanesStore.getState().rootPane as Panel;
-      expect(paneAfter.tabs.find((t) => t.id === tabId)).toBeDefined();
-    });
-
-    it("关闭终端标签时应保存到 closedTabs", () => {
-      const paneId = usePanesStore.getState().rootPane.id;
-      usePanesStore.getState().addTab(paneId, { projectId: "proj-1", projectPath: "/tmp/proj1" });
-      usePanesStore.getState().addTab(paneId, { projectId: "proj-2", projectPath: "/tmp/proj2" });
-
-      const pane = usePanesStore.getState().rootPane as Panel;
-      // 关闭第二个 tab（有 projectPath 的终端标签）
-      const tabToClose = pane.tabs[1];
-      usePanesStore.getState().closeTab(paneId, tabToClose.id);
-
-      const closedTabs = usePanesStore.getState().closedTabs;
-      expect(closedTabs).toHaveLength(1);
-      expect(closedTabs[0].projectPath).toBe(tabToClose.projectPath);
+      expect(usePanesStore.getState().beginTerminalColdRestore(tabId, leafId)).toBe("old-session");
+      usePanesStore.getState().finishTerminalColdRestore(tabId, leafId, "old-session", true);
+      leaf = ((usePanesStore.getState().rootPane as Panel).tabs[1].terminalRootPane)!;
+      expect(leaf.type === "leaf" ? leaf.savedSessionId : "unexpected").toBeUndefined();
+      expect(leaf.type === "leaf" ? leaf.restoreBlockedReason : "unexpected").toBeUndefined();
+      expect(leaf.type === "leaf" ? leaf.restoring : false).toBe(true);
+      expect(leaf.type === "leaf" ? leaf.launchAttempt : 0).toBe(1);
     });
   });
 
@@ -450,7 +336,7 @@ describe("usePanesStore", () => {
       tab = ((usePanesStore.getState().rootPane as Panel).tabs[1]) as Tab;
       const closingTerminalPaneId = tab.activeTerminalPaneId!;
 
-      usePanesStore.getState().closeTerminalPane(tab.id, closingTerminalPaneId);
+      usePanesStore.getState().removeTerminalLeafInternal(tab.id, closingTerminalPaneId, "user-close");
 
       const updatedTab = ((usePanesStore.getState().rootPane as Panel).tabs[1]) as Tab;
       // 不上提：保留单 child split 壳，幸存 leaf 不 remount
@@ -470,7 +356,7 @@ describe("usePanesStore", () => {
       let tab = ((usePanesStore.getState().rootPane as Panel).tabs[1]) as Tab;
       usePanesStore.getState().splitTerminalPane(tab.id, tab.activeTerminalPaneId!, "right");
       tab = ((usePanesStore.getState().rootPane as Panel).tabs[1]) as Tab;
-      usePanesStore.getState().closeTerminalPane(tab.id, tab.activeTerminalPaneId!);
+      usePanesStore.getState().removeTerminalLeafInternal(tab.id, tab.activeTerminalPaneId!, "user-close");
 
       tab = ((usePanesStore.getState().rootPane as Panel).tabs[1]) as Tab;
       const shellId = tab.terminalRootPane!.id;
@@ -709,7 +595,7 @@ describe("usePanesStore", () => {
       });
 
       tab = (usePanesStore.getState().rootPane as Panel).tabs[1];
-      expect(tab.launchError).toMatchObject({ code: "PATH_NOT_FOUND" });
+      // 批5 绞杀：launchError 单源在 leaf，tab 不再物化
       expect(tab.terminalRootPane).toMatchObject({
         type: "leaf",
         launchError: { code: "PATH_NOT_FOUND" },
@@ -718,7 +604,6 @@ describe("usePanesStore", () => {
       usePanesStore.getState().retryTerminalLaunch(tab.id, leafId);
 
       tab = (usePanesStore.getState().rootPane as Panel).tabs[1];
-      expect(tab.launchError).toBeUndefined();
       expect(tab.launchAttempt).toBe(1);
       expect(tab.terminalRootPane).toMatchObject({
         type: "leaf",
@@ -990,7 +875,7 @@ describe("usePanesStore", () => {
       // 关闭一个 tab
       const pane = usePanesStore.getState().rootPane as Panel;
       const tabToClose = pane.tabs[1];
-      usePanesStore.getState().closeTab(paneId, tabToClose.id);
+      usePanesStore.getState().removeTabsInternal([tabToClose.id], "user-close");
 
       expect(usePanesStore.getState().closedTabs).toHaveLength(1);
 
@@ -1011,6 +896,74 @@ describe("usePanesStore", () => {
 
       const tabCountAfter = (usePanesStore.getState().rootPane as Panel).tabs.length;
       expect(tabCountAfter).toBe(tabCountBefore);
+    });
+
+    it("应往返保留 title 与 cliTool（此前丢字段：标题被重算、CLI 配置丢失）", () => {
+      const paneId = usePanesStore.getState().rootPane.id;
+      usePanesStore.getState().addTab(paneId, {
+        projectId: "proj-1",
+        projectPath: "/tmp/proj1",
+        cliTool: "codex",
+        customTitle: "我的自定义标题",
+      });
+
+      const pane = usePanesStore.getState().rootPane as Panel;
+      const tabToClose = pane.tabs[pane.tabs.length - 1];
+      expect(tabToClose.title).toBe("我的自定义标题");
+      usePanesStore.getState().removeTabsInternal([tabToClose.id], "user-close");
+
+      usePanesStore.getState().reopenClosedTab(usePanesStore.getState().activePaneId);
+
+      const restored = usePanesStore
+        .getState()
+        .allPanels()
+        .flatMap((p) => p.tabs)
+        .find((t) => t.projectPath === "/tmp/proj1");
+      expect(restored).toBeTruthy();
+      expect(restored!.title).toBe("我的自定义标题");
+      expect(restored!.cliTool).toBe("codex");
+    });
+
+    it("旧快照只有 launchClaude 时应恢复为 claude（对齐 handleCloneTab 的回退表达式）", () => {
+      const paneId = usePanesStore.getState().rootPane.id;
+      usePanesStore.setState({
+        closedTabs: [{
+          projectId: "proj-legacy",
+          projectPath: "/tmp/legacy",
+          title: "Legacy (Claude)",
+          launchClaude: true,
+        }],
+      });
+
+      usePanesStore.getState().reopenClosedTab(paneId);
+
+      const restored = usePanesStore
+        .getState()
+        .allPanels()
+        .flatMap((p) => p.tabs)
+        .find((t) => t.projectPath === "/tmp/legacy");
+      expect(restored).toBeTruthy();
+      expect(restored!.title).toBe("Legacy (Claude)");
+      expect(restored!.cliTool).toBe("claude");
+    });
+
+    it("reopen 后应把 closedTabs 裁剪到上限 20（push 点上限由 B1-05 收口）", () => {
+      const paneId = usePanesStore.getState().rootPane.id;
+      const snapshots = Array.from({ length: 30 }, (_, i) => ({
+        projectId: `proj-${i}`,
+        projectPath: `/tmp/proj-${i}`,
+        title: `Tab ${i}`,
+      }));
+      usePanesStore.setState({ closedTabs: snapshots });
+
+      // 弹出最新的一个（proj-29），剩 29 条，裁剪后应只留最近的 20 条
+      usePanesStore.getState().reopenClosedTab(paneId);
+
+      const closed = usePanesStore.getState().closedTabs;
+      expect(closed).toHaveLength(20);
+      // 保尾不保头：最旧的被丢弃，栈顶是 proj-28
+      expect(closed[closed.length - 1].projectId).toBe("proj-28");
+      expect(closed[0].projectId).toBe("proj-9");
     });
   });
 
@@ -1337,5 +1290,32 @@ describe("attachSessionToAnchor", () => {
     const tab = pane.tabs.find((item) => item.sessionId === "pty-readonly")!;
     expect(tab.terminalRootPane?.type === "leaf" && tab.terminalRootPane.leaseReadOnly).toBe(true);
     expect(tab.leaseReadOnly).toBe(true);
+  });
+});
+
+describe("reopenClosedTab 无损恢复（批4 扩容）", () => {
+  it("恢复 pinned 与 starred 身份（此前只恢复创建参数）", () => {
+    const panel = createPanel();
+    usePanesStore.setState({
+      rootPane: panel,
+      activePaneId: panel.id,
+      layouts: [{ id: "l1", name: "L1", kind: "normal", rootPane: panel, activePaneId: panel.id }],
+      currentLayoutId: "l1",
+      closedTabs: [{
+        projectId: "p1",
+        projectPath: "/tmp/p1",
+        title: "原标题",
+        pinned: true,
+        starred: true,
+      }],
+    });
+
+    usePanesStore.getState().reopenClosedTab(panel.id);
+
+    const pane = usePanesStore.getState().findPaneById(panel.id);
+    const restored = pane?.type === "panel" ? pane.tabs[pane.tabs.length - 1] : undefined;
+    expect(restored?.title).toBe("原标题");
+    expect(restored?.pinned).toBe(true);
+    expect(restored?.starred).toBe(true);
   });
 });

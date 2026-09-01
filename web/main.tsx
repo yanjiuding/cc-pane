@@ -13,6 +13,7 @@ import App from "./App";
 import "./assets/index.css";
 import { recordFrontendCrash } from "@/utils/frontendCrashLog";
 import { installAppMenuPasteHandler } from "@/utils/appMenuPaste";
+import { isolateSpecialWindowShape } from "@/stores/useThemeStore";
 
 const appPlatform = (() => {
   const platform = navigator.platform.toLowerCase();
@@ -54,6 +55,18 @@ window.addEventListener("unhandledrejection", (e) => {
 
 async function renderRoot() {
   const mode = new URLSearchParams(window.location.search).get("mode");
+  if (appPlatform === "linux") {
+    try {
+      const { getDisplayServer } = await import("@/services/platformService");
+      const displayServer = await getDisplayServer();
+      if (displayServer) document.documentElement.dataset.displayServer = displayServer;
+    } catch {
+      // Web mode and older hosts may not expose this optional diagnostics command.
+    }
+  }
+  if (mode === "ccchan" || mode === "popup" || mode === "webgl-lab") {
+    isolateSpecialWindowShape();
+  }
   const root = ReactDOM.createRoot(document.getElementById("root")!);
 
   if (mode === "ccchan") {

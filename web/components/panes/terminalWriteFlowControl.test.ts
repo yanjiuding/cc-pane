@@ -2,6 +2,31 @@ import { describe, expect, it, vi } from "vitest";
 import { createTerminalWriteFlowControl } from "./terminalWriteFlowControl";
 
 describe("createTerminalWriteFlowControl", () => {
+  it("applies backpressure with the default watermarks after a bounded burst", async () => {
+    const callbacks: Array<() => void> = [];
+    let completeImmediately = false;
+    const target = {
+      write: vi.fn((_data: string, callback?: () => void) => {
+        if (!callback) return;
+        if (completeImmediately) callback();
+        else callbacks.push(callback);
+      }),
+    };
+
+    const flow = createTerminalWriteFlowControl(target);
+    const writes = Array.from(
+      { length: 10 },
+      (_, index) => flow.write(`${index}`.padEnd(16 * 1024, "x")),
+    );
+
+    expect(target.write.mock.calls.length).toBeLessThan(writes.length);
+    expect(target.write).toHaveBeenCalledTimes(4);
+    completeImmediately = true;
+    while (callbacks.length > 0) callbacks.shift()?.();
+    await Promise.all(writes);
+    expect(target.write).toHaveBeenCalledTimes(writes.length);
+  });
+
   it("writes immediately when flow control is disabled", async () => {
     const callbacks: Array<() => void> = [];
     const target = {
@@ -37,8 +62,8 @@ describe("createTerminalWriteFlowControl", () => {
     const flow = createTerminalWriteFlowControl(target, {
       enabled: true,
       bytesThreshold: 0,
-      highWatermark: 1,
-      lowWatermark: 1,
+      highWatermark: 2,
+      lowWatermark: 0,
     });
 
     const first = flow.write("first");
@@ -75,8 +100,8 @@ describe("createTerminalWriteFlowControl", () => {
     const flow = createTerminalWriteFlowControl(target, {
       enabled: true,
       bytesThreshold: 0,
-      highWatermark: 0,
-      lowWatermark: 1,
+      highWatermark: 1,
+      lowWatermark: 0,
     });
 
     const first = flow.write("first");
@@ -95,5 +120,60 @@ describe("createTerminalWriteFlowControl", () => {
     await first;
     callbacks.shift()?.();
     await blockedWrite;
+  });
+
+  it("dispose 拒绝排队中的写入（否则卸载后 Promise 永不 settle）", async () => {
+    const target = {
+      write: vi.fn((_data: string, _callback?: () => void) => {
+        // 从不调 callback：模拟 xterm 卡住 / 视图卸载途中
+      }),
+    };
+
+    const flow = createTerminalWriteFlowControl(target, {
+      enabled: true,
+      bytesThreshold: 0,
+      highWatermark: 1,
+      lowWatermark: 0,
+    });
+
+    flow.write("in-flight");
+    const queued = flow.write("queued");
+    await Promise.resolve();
+    expect(flow.queueLength()).toBe(1);
+
+    // 这些 Promise 的等待方（terminalOutputHandler）在 catch 里归还流控信用；
+    // 不 reject 的话信用永远还不回去，上游窗口被永久缩小一截。
+    flow.dispose("terminal view unmounted");
+    await expect(queued).rejects.toThrow("terminal view unmounted");
+    expect(flow.queueLength()).toBe(0);
+  });
+
+  it("dispose 后可继续写入（reset 语义不被破坏）", async () => {
+    const callbacks: Array<() => void> = [];
+    const target = {
+      write: vi.fn((_data: string, callback?: () => void) => {
+        if (callback) callbacks.push(callback);
+      }),
+    };
+
+    const flow = createTerminalWriteFlowControl(target, {
+      enabled: true,
+      bytesThreshold: 0,
+      highWatermark: 1,
+      lowWatermark: 0,
+    });
+
+    flow.write("first");
+    const blocked = flow.write("blocked");
+    await Promise.resolve();
+    flow.dispose();
+    await expect(blocked).rejects.toThrow();
+
+    // 闸门已复位：新的写入立刻通过，而不是卡在 dispose 前的 blocked 状态
+    const after = flow.write("after");
+    await Promise.resolve();
+    expect(target.write).toHaveBeenCalledTimes(2);
+    callbacks.pop()?.();
+    await after;
   });
 });

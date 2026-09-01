@@ -7,6 +7,8 @@ import { SortableContext, horizontalListSortingStrategy } from "@dnd-kit/sortabl
 import { useTranslation } from "react-i18next";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { IconTooltipButton } from "@/components/ui/IconTooltipButton";
+import { focusTab } from "@/hooks/useFocusTab";
+import { asTabId } from "@/types/ids";
 import {
   useActivityBarStore,
   useLayoutUiStore,
@@ -17,6 +19,7 @@ import { matchLayoutPreset } from "@/stores/usePanesStore";
 import type { LayoutEntry } from "@/types";
 import type { LayoutPresetId } from "@/types/pane";
 import LayoutDeleteDialog, { summarizeLayoutDelete, type DeleteSummary } from "./LayoutDeleteDialog";
+import CanvasDisplayToggle from "@/components/canvas/CanvasDisplayToggle";
 import SortableLayoutTab from "./SortableLayoutTab";
 import { deriveLayoutStatusSummary } from "./layoutStatusSummary";
 import { deriveLayoutTypeSummary } from "./layoutTypeSummary";
@@ -113,6 +116,7 @@ export default function LayoutTopBar() {
   // 类型计数桁的跳转：先切到目标布局，再把 active 指针指过去。
   // 只改指针不动挂载——切布局的 keep-alive 靠 display:none，卸载会重建终端。
   function jumpToTab(layoutId: string, paneId: string, tabId: string) {
+    if (focusTab(asTabId(tabId), { switchAppView: true })) return;
     setAppViewMode("panes");
     if (layoutId !== currentLayoutId) switchLayout(layoutId);
     setActivePane(paneId);
@@ -289,6 +293,13 @@ export default function LayoutTopBar() {
           })}
         </div>
       )}
+
+      <div
+        className="ml-1 flex flex-shrink-0 items-center border-l pl-1.5"
+        style={{ borderColor: "var(--app-border)" }}
+      >
+        <CanvasDisplayToggle />
+      </div>
 
       <div
         className={`flex flex-shrink-0 items-center border-l pl-1.5 ${

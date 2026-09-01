@@ -10,6 +10,8 @@ import { useWorkspaceWatcher } from "@/hooks/useWorkspaceWatcher";
 import { useOrchestratorListener } from "@/hooks/useOrchestratorListener";
 import { useAiPanelListener } from "@/hooks/useAiPanelListener";
 import { useOrphanSessionReconciler } from "@/hooks/useOrphanSessionReconciler";
+import { useHiddenSessionReporter } from "@/hooks/useHiddenSessionReporter";
+import { useTabAttentionWiring } from "@/hooks/useTabAttentionWiring";
 import useOrchestratorSync from "@/hooks/useOrchestratorSync";
 import useLayoutSwitcherSync from "@/hooks/useLayoutSwitcherSync";
 import { useLaunchWarnings } from "@/hooks/useLaunchWarnings";
@@ -24,6 +26,7 @@ import { useAppLifecycleLate } from "@/hooks/useAppLifecycleLate";
 import { useShortcutRegistrations } from "@/hooks/useShortcutRegistrations";
 import { useOpenTerminal } from "@/hooks/useOpenTerminal";
 import { useQuickCommandsSync } from "@/hooks/useQuickCommandsSync";
+import { usePipeEventListener } from "@/hooks/usePipeEventListener";
 import LauncherDialog from "@/components/launcher/LauncherDialog";
 
 export default function App() {
@@ -76,9 +79,14 @@ function MainApp() {
 
   // 孤儿终端会话对账回收（仅桌面端；daemon TTL 兜底覆盖 app 关闭时段）
   useOrphanSessionReconciler();
+  useHiddenSessionReporter();
+  useTabAttentionWiring();
 
   // fix(M4) review: Orchestrator 同步提升到 App 顶层，全局只挂一次。
   useOrchestratorSync();
+
+  // 编排通信事件全局订阅，避免用户在 panel 模式时丢失一次性事件。
+  usePipeEventListener();
 
   // Layout switcher 浮窗与主窗布局状态同步。
   useLayoutSwitcherSync();

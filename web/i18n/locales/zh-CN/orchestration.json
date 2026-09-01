@@ -22,6 +22,13 @@
     "title": "暂无编排任务",
     "description": "由 leader/worker 派发的任务会出现在这里"
   },
+  "composer": {
+    "noProject": "无项目",
+    "placeholder": "输入任务...",
+    "project": "项目",
+    "cli": "CLI",
+    "send": "发送"
+  },
   "emptyNotifications": {
     "title": "暂无通知",
     "description": "任务完成或出错时会在这里提醒"
@@ -56,7 +63,10 @@
     "metadata": "元数据",
     "noMetadata": "无元数据",
     "noTaskSelected": "未选择任务",
-    "noTaskSelectedDesc": "从编排列表中选择一个任务。"
+    "noTaskSelectedDesc": "从编排列表中选择一个任务。",
+    "relatedTodos": "关联 Todo",
+    "openTodo": "打开 Todo 详情",
+    "todosMissing": "{{count}} 条已删除或不可见"
   },
   "output": {
     "noSession": "无关联的终端会话",
@@ -83,6 +93,7 @@
     "project": "项目",
     "allProjects": "全部项目",
     "allRoles": "全部角色",
+    "filters": "筛选",
     "roleAll": "全部",
     "details": "详情",
     "kill": "终止会话",
@@ -97,5 +108,45 @@
     "deleteCascadeTitle": "删除 leader 及全部 worker",
     "deleteCascadeDesc": "将同时删除 {{count}} 个 worker 任务。"
   },
-  "closeOverlay": "关闭编排浮层"
+  "closeOverlay": "关闭编排浮层",
+  "showTerminalCanvas": "显示终端画布",
+  "hideTerminalCanvas": "隐藏终端画布",
+  "canvasAnimationSettings": "画布动画强度",
+  "canvasAnimationFull": "完整动画",
+  "canvasAnimationReduced": "降低动态效果",
+  "canvasAnimationOff": "关闭动画",
+  "canvasReplayFlow": "演示管道传输",
+  "canvasNodeTask": "任务",
+  "canvasNodeTerminal": "终端",
+  "canvasNodeMedia": "媒体",
+  "canvasNodeLeader": "主 CLI",
+  "canvasNodeWorker": "子 CLI",
+  "canvasMoveNode": "拖动调整终端位置",
+  "canvasResizeNode": "拉伸调整 {{name}} 的终端尺寸",
+  "canvasOpenTerminal": "打开 {{name}} 的终端",
+  "canvasEmpty": "暂无可视化终端",
+  "canvasMediaNoPreview": "暂无媒体预览",
+  "canvasMediaPreviewUnavailable": "媒体预览不可用",
+  "canvasMediaWaiting": "等待媒体生成",
+  "canvasMediaOffscreen": "预览已暂停（节点在视口外）",
+  "canvasMediaProgress": "媒体进度 {{percent}}%",
+  "canvasMediaProbeUnavailable": "封装元数据探测不可用",
+  "canvasMediaOperation": {
+    "textToImage": "文生图",
+    "imageToImage": "图生图",
+    "textToVideo": "文生视频",
+    "imageToVideo": "图生视频",
+    "edit": "编辑",
+    "upscale": "放大",
+    "extend": "延长"
+  },
+  "canvasStatus": {
+    "pending": "待执行",
+    "running": "运行中",
+    "waiting": "等待中",
+    "completed": "已完成",
+    "failed": "失败",
+    "idle": "空闲",
+    "offline": "离线"
+  }
 }

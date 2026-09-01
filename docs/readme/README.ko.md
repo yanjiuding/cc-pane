@@ -202,7 +202,7 @@ CC-Panes는 터미널에서 실행되는 모든 CLI 에이전트와 함께 동�
 
 ## 개발
 
-기여 안내는 [CONTRIBUTING.md](../../CONTRIBUTING.md)를 참고하세요.
+기여 안내는 [CONTRIBUTING.md](https://github.com/wuxiran/cc-pane/blob/main/CONTRIBUTING.md)를 참고하세요.
 
 ```bash
 git clone https://github.com/wuxiran/cc-pane.git
@@ -226,8 +226,10 @@ cargo test --workspace
 
 ## 라이선스
 
-CC-Panes는 [GPL-3.0](../../LICENSE) 라이선스의 무료 오픈 소스입니다.
+CC-Panes는 [GPL-3.0](https://github.com/wuxiran/cc-pane/blob/main/LICENSE) 라이선스의 무료 오픈 소스입니다.
 
 ## 감사
 
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [Tauri](https://tauri.app/) | [xterm.js](https://xtermjs.org/) | [portable-pty](https://github.com/wez/wezterm/tree/main/pty) | [Allotment](https://github.com/johnwalley/allotment) | [shadcn/ui](https://ui.shadcn.com/)
+커뮤니티 및 후원: [Linux.do](https://linux.do) | [Sponsor relay hub](https://hub.nocannobb.com)
+
+사용 기술: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [Tauri](https://tauri.app/) | [xterm.js](https://xtermjs.org/) | [portable-pty](https://github.com/wez/wezterm/tree/main/pty) | [Allotment](https://github.com/johnwalley/allotment) | [shadcn/ui](https://ui.shadcn.com/)

@@ -1,6 +1,7 @@
-import { Command, FolderTree, Settings } from "lucide-react";
+import { Command, FolderTree, ImagePlus, Settings } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import LayoutBar from "@/components/LayoutBar";
+import ModuleAddMenu from "@/components/modules/ModuleAddMenu";
 import ModulePlacementHint from "@/components/modules/ModulePlacementHint";
 import {
   ContextMenu,
@@ -117,7 +118,7 @@ function ModuleContextMenu() {
         {t("moduleMenu.title")}
       </ContextMenuLabel>
       <ContextMenuSeparator />
-      {MODULE_CONSUMERS.contextMenu.map((module) => {
+      {MODULE_CONSUMERS.contextMenu.filter((module) => module.configurable !== false).map((module) => {
         const Icon = module.icon;
         const preference = preferences[module.id];
         return (
@@ -191,6 +192,7 @@ export default function ActivityBar() {
   const sidebarVisible = useActivityBarStore((state) => state.sidebarVisible);
   const activityBarVisible = useActivityBarStore((state) => state.activityBarVisible);
   const toggleView = useActivityBarStore((state) => state.toggleView);
+  const toggleMediaMode = useActivityBarStore((state) => state.toggleMediaMode);
   const appViewMode = useActivityBarStore((state) => state.appViewMode);
   const orchestrationOverlayOpen = useActivityBarStore((state) => state.orchestrationOverlayOpen);
   const openSettings = useDialogStore((state) => state.openSettings);
@@ -210,8 +212,8 @@ export default function ActivityBar() {
 
   const isModuleActive = (id: ModuleId) => {
     if (id === "orchestration") return orchestrationOverlayOpen;
-    if (id === "resources" || id === "todo") return appViewMode === id;
-    return activeView === id && sidebarVisible && appViewMode !== "files";
+    if (id === "todo") return appViewMode === id && sidebarVisible;
+    return activeView === id && sidebarVisible && appViewMode === "panes";
   };
 
   return (
@@ -219,7 +221,7 @@ export default function ActivityBar() {
       <ContextMenuTrigger asChild>
         <div
           data-testid="activity-bar"
-          className="activity-bar flex shrink-0 select-none flex-col items-center py-2"
+          className="activity-bar shape-surface flex shrink-0 select-none flex-col items-center py-2"
           style={{
             width: 56,
             height: "100%",
@@ -247,8 +249,14 @@ export default function ActivityBar() {
             <ActivityBarIcon
               icon={<FolderTree className="h-[22px] w-[22px]" strokeWidth={1.5} />}
               label={t("workspaces")}
-              active={activeView === "explorer" && sidebarVisible && appViewMode !== "files"}
+              active={activeView === "explorer" && sidebarVisible && appViewMode === "panes"}
               onClick={() => toggleView("explorer")}
+            />
+            <ActivityBarIcon
+              icon={<ImagePlus className="h-[22px] w-[22px]" strokeWidth={1.5} />}
+              label={t("mediaGeneration")}
+              active={appViewMode === "imageGen" || appViewMode === "videoGen"}
+              onClick={toggleMediaMode}
             />
             {visibleModules.map((module) => {
               const Icon = module.icon;
@@ -268,6 +276,7 @@ export default function ActivityBar() {
 
           <div className="mt-auto flex w-full flex-col items-center gap-1.5 pb-2">
             {layoutSwitcherMode === "corner" && <LayoutBar />}
+            <ModuleAddMenu />
             <ActivityBarIcon
               icon={<Settings className="h-[22px] w-[22px]" strokeWidth={1.5} />}
               label={t("settings", { ns: "common", defaultValue: "Settings" })}

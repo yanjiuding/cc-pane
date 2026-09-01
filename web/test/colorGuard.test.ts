@@ -17,6 +17,7 @@ const ALLOWLIST: Record<string, string[]> = {
   "editor/JsonEditor.tsx": ["#22863a", "#005cc5", "#d73a49", "#6f42c1", "#e36209", "#586069"],
   // 壁纸 dim 层必须使用中性黑混合，避免随主题产生彩色遮罩。
   "layout/MainWallpaperLayer.tsx": ["#000"],
+  "settings/WallpaperPreview.tsx": ["#000"],
   // Local History 标签来源色区分 git/会话/用户/构建/恢复，属于类别编码。
   "localhistory/useLocalHistoryData.ts": [
     "#f59e0b",
@@ -64,23 +65,11 @@ const ALLOWLIST: Record<string, string[]> = {
     "#28f0f0",
     "#ebebeb",
     "rgba(${r}, ${g}, ${b}, ${alpha})",
+    "rgba(${match[1]}, ${match[2]}, ${match[3]}, 0)",
     "rgba(0, 0, 0, 0)",
   ],
-  // Provider 品牌与产品身份色，不随主题状态变化。
-  "providers/ProviderAvatar.tsx": [
-    "#E8590C",
-    "#FF9900",
-    "#4285F4",
-    "#6366F1",
-    "#6B7280",
-    "#10A37F",
-    "#F97316",
-    "#2563EB",
-    "#8B5CF6",
-    "#111827",
-    "#71767B",
-    "#fff",
-  ],
+  // 品牌身份色已迁到 --app-identity-provider-*；只剩头像字色（底色恒为深色品牌色）。
+  "providers/ProviderAvatar.tsx": ["#fff"],
   "providers/ProviderCard.tsx": ["#6B7280"],
   // 导入类型使用 Provider/Skill/MCP 类别色；背板黑色仅用于模态 dim。
   "resources/ImportConfirmDialog.tsx": ["#E8590C", "#8B5CF6", "#0EA5E9", "rgba(0,0,0,0.5)"],
@@ -183,6 +172,34 @@ describe("direct color guard", () => {
         `light 缺少：${missingInLight.join(", ") || "无"}`,
       ].join("\n"),
     ).toEqual([]);
+  });
+
+  // 主题预设块只覆盖 :root/.dark 的一个子集，其余 token 靠继承取值（暗色主题同时挂
+  // .dark class，继承到的是暗色值）。护栏管两件事：①不许出现 :root 里没有的野 token
+  // （拼错的 key 只会静默不生效）；②四个主题块必须覆盖同一套 token，否则某个主题少定义
+  // 一个键就会静默漂移成别的主题的颜色，肉眼要逐主题切才看得出来。
+  it("每个 [data-theme] 主题块的 --app-* 集合一致且是 :root 的子集", () => {
+    const rootTokens = appTokens(themeBlock(indexCss, ":root"));
+    const themeNames = [...indexCss.matchAll(/:root\[data-theme="([a-z0-9-]+)"\]\s*\{/gi)]
+      .map((match) => match[1]);
+    expect(themeNames.length, "index.css 里应至少有一个 [data-theme] 主题块").toBeGreaterThan(0);
+
+    const perTheme = themeNames.map((name) => ({
+      name,
+      tokens: appTokens(themeBlock(indexCss, `:root[data-theme="${name}"]`)),
+    }));
+
+    const unknown = perTheme.flatMap(({ name, tokens }) =>
+      difference(tokens, rootTokens).map((token) => `${name}: ${token}`),
+    );
+    expect(unknown, `主题块里存在 :root 未定义的 token：\n${unknown.join("\n")}`).toEqual([]);
+
+    const [first, ...rest] = perTheme;
+    const drift = rest.flatMap(({ name, tokens }) => [
+      ...difference(first.tokens, tokens).map((token) => `${name} 缺少 ${token}`),
+      ...difference(tokens, first.tokens).map((token) => `${name} 多出 ${token}`),
+    ]);
+    expect(drift, `主题块之间 token 覆盖面不一致：\n${drift.join("\n")}`).toEqual([]);
   });
 
   it("原生表单控件应随主题使用对应的 color-scheme", () => {

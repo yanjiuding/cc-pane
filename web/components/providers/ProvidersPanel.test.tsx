@@ -1,4 +1,4 @@
-import { render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,21 +16,41 @@ import ProvidersPanel from "./ProvidersPanel";
 
 // 运行配置面板与 Provider 表单都是重组件，桩掉并回显关键 props
 vi.mock("./LaunchProfilesPanel", () => ({
-  default: ({ initialTool }: { initialTool?: string }) => (
-    <div data-testid="launch-profiles">{initialTool}</div>
+  default: ({ tool, onDirtyChange }: { tool?: string; onDirtyChange?: (dirty: boolean) => void }) => (
+    <div data-testid="launch-profiles">
+      {tool}
+      <button type="button" onClick={() => onDirtyChange?.(true)}>mark-profile-dirty</button>
+    </div>
   ),
 }));
 
 vi.mock("./ProviderFormPanel", () => ({
   default: ({
     editProvider,
+    duplicateSeed,
     preset,
+    onBack,
+    onSaved,
+    onDirtyChange,
   }: {
     editProvider?: Provider | null;
+    duplicateSeed?: Provider | null;
     preset?: { id: string } | null;
+    onBack?: () => void;
+    onSaved?: () => void;
+    onDirtyChange?: (dirty: boolean) => void;
   }) => (
     <div data-testid="provider-form">
-      {editProvider ? `edit:${editProvider.name}` : preset ? `preset:${preset.id}` : "new"}
+      {editProvider
+        ? `edit:${editProvider.name}`
+        : duplicateSeed
+          ? `dup:${duplicateSeed.name}`
+          : preset
+            ? `preset:${preset.id}`
+            : "new"}
+      <button type="button" onClick={onBack}>form-back</button>
+      <button type="button" onClick={onSaved}>form-saved</button>
+      <button type="button" onClick={() => onDirtyChange?.(true)}>mark-provider-dirty</button>
     </div>
   ),
 }));
@@ -111,10 +131,24 @@ function setupStores(providers: Provider[] = []) {
   return actions;
 }
 
+// 子页切换已改为统一 header 的 SegmentedTabs（role=tab）
 async function switchToProvidersList(user: ReturnType<typeof userEvent.setup>) {
   await user.click(
-    screen.getByRole("button", { name: i18n.t("settings:providerCredentialsTab") })
+    screen.getByRole("tab", { name: i18n.t("settings:providerCredentialsTab") })
   );
+}
+
+async function selectCli(
+  user: ReturnType<typeof userEvent.setup>,
+  label: string,
+) {
+  await user.click(screen.getByRole("combobox", {
+    name: i18n.t("settings:cliToolSelect"),
+  }));
+  const listbox = await screen.findByRole("listbox");
+  await user.click(within(listbox).getByRole("option", {
+    name: new RegExp(label),
+  }));
 }
 
 describe("ProvidersPanel", () => {
@@ -129,6 +163,22 @@ describe("ProvidersPanel", () => {
     expect(actions.loadProviders).toHaveBeenCalled();
   });
 
+  it("pins the credential view without rendering the internal view switcher", () => {
+    setupStores();
+    render(<ProvidersPanel view="providers" />);
+
+    expect(screen.getByText(i18n.t("settings:systemProviderName"))).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: i18n.t("settings:launchProfilesTab") })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: i18n.t("settings:providerCredentialsTab") })).not.toBeInTheDocument();
+  });
+
+  it("does not duplicate the preset creation action in the provider header", () => {
+    setupStores([makeProvider()]);
+    render(<ProvidersPanel compact view="providers" />);
+
+    expect(screen.queryByRole("button", { name: i18n.t("settings:fromPreset") })).not.toBeInTheDocument();
+  });
+
   it("switches to the provider credential list and shows the empty state", async () => {
     const user = userEvent.setup();
     setupStores();
@@ -138,6 +188,21 @@ describe("ProvidersPanel", () => {
     // 展示 System 条目 + 空态引导文案。
     expect(screen.getByText(i18n.t("settings:systemProviderName"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("settings:emptyDesc"))).toBeInTheDocument();
+  });
+
+  it("asks before switching top views when a launch profile is dirty", async () => {
+    const user = userEvent.setup();
+    setupStores();
+    render(<ProvidersPanel />);
+
+    await user.click(screen.getByRole("button", { name: "mark-profile-dirty" }));
+    await switchToProvidersList(user);
+
+    expect(screen.getByTestId("launch-profiles")).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: i18n.t("common:unsavedChangesTitle") })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: i18n.t("common:discardChanges") }));
+    expect(screen.getByText(i18n.t("settings:systemProviderName"))).toBeInTheDocument();
   });
 
   it("lists providers compatible with the active CLI tab", async () => {
@@ -154,9 +219,7 @@ describe("ProvidersPanel", () => {
     expect(screen.queryByText("Codex API")).not.toBeInTheDocument();
 
     // 切到 codex tab
-    await user.click(
-      screen.getByRole("button", { name: new RegExp(i18n.t("settings:tabCodex")) })
-    );
+    await selectCli(user, i18n.t("settings:tabCodex"));
     expect(screen.getByText("Codex API")).toBeInTheDocument();
     expect(screen.queryByText("Claude API")).not.toBeInTheDocument();
   });
@@ -184,9 +247,7 @@ describe("ProvidersPanel", () => {
       i18n.t("settings:defaultBadge"),
     );
 
-    await user.click(
-      screen.getByRole("button", { name: new RegExp(i18n.t("settings:tabCodex")) }),
-    );
+    await selectCli(user, i18n.t("settings:tabCodex"));
     expect(screen.getByText("Codex Default").closest(".group")).toHaveTextContent(
       i18n.t("settings:defaultBadge"),
     );
@@ -254,8 +315,9 @@ describe("ProvidersPanel", () => {
     await switchToProvidersList(user);
 
     await user.click(screen.getByLabelText(i18n.t("settings:duplicate")));
+    // 复制走 duplicateSeed → 标题与表单状态属「新增」语义，避免误落 update 路径。
     expect(screen.getByTestId("provider-form")).toHaveTextContent(
-      "edit:Claude API (Copy)"
+      "dup:Claude API (Copy)"
     );
     expect(toast.success).toHaveBeenCalledWith(i18n.t("settings:duplicated"));
   });
@@ -280,12 +342,26 @@ describe("ProvidersPanel", () => {
     await user.click(
       screen.getAllByRole("button", { name: new RegExp(i18n.t("settings:fromPreset")) })[0]
     );
+    expect(screen.getByRole("heading", { name: i18n.t("settings:fromPreset") })).toBeInTheDocument();
     expect(screen.getByText(i18n.t("settings:selectPresetOrCustom"))).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: new RegExp(i18n.t("settings:manualConfig")) })
     );
     expect(screen.getByTestId("provider-form")).toHaveTextContent("new");
+  });
+
+  it("returns to the preset picker when backing out of a preset form", async () => {
+    const user = userEvent.setup();
+    setupStores();
+    render(<ProvidersPanel view="providers" />);
+
+    await user.click(screen.getByRole("button", { name: i18n.t("settings:fromPreset") }));
+    await user.click(screen.getByRole("button", { name: /Anthropic/ }));
+    expect(screen.getByTestId("provider-form")).toHaveTextContent("preset:anthropic_official");
+
+    await user.click(screen.getByRole("button", { name: "form-back" }));
+    expect(screen.getByRole("heading", { name: i18n.t("settings:fromPreset") })).toBeInTheDocument();
   });
 
   it("offers no launch action and points at the global launcher instead", async () => {

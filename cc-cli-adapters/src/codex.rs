@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 use toml_edit::{DocumentMut, Item};
-use tracing::info;
+use tracing::{info, warn};
 
 const HOOK_BINARY_NAME: &str = "cc-panes-cli-hook";
 const LEGACY_HOOK_BINARY_NAME: &str = "cc-panes-hook";
@@ -24,6 +24,9 @@ const PLAN_ARCHIVE_UNSUPPORTED: &str =
 const CC_PANE_EVENT_UNSUPPORTED: &str =
     "Codex CLI does not expose this hook event yet. Only SessionStart and PostToolUse are usable.";
 const CCPANES_CODEX_API_KEY_ENV: &str = "CCPANES_CODEX_API_KEY";
+/// YOLO trust 条目的归属标记（行内注释）。改动它会让既有标记失联——
+/// cleanup 按 contains 匹配，只能追加变体、不能改写。
+const CCPANES_TRUST_MARKER: &str = "managed by cc-panes";
 
 struct HookDef {
     name: &'static str,
@@ -85,6 +88,14 @@ impl CodexAdapter {
                 supports_workspace: true,
                 supports_project_hooks: true,
                 supports_issued_session_id: false,
+                supports_rpc: false,
+                supports_structured_result: false,
+                supports_yolo: true,
+                supports_orchestrated_launch: true,
+                // effort → `-c model_reasoning_effort`；codex 无 verbose/maxTurns 对应项
+                supports_effort_option: true,
+                supports_verbose_option: false,
+                supports_max_turns_option: false,
                 compatible_provider_types: vec!["open_ai".into()],
             },
         }
@@ -247,6 +258,87 @@ impl CodexAdapter {
         args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
     }
 
+    /// 构造 `skills.config` 的启动期覆盖值。
+    ///
+    /// `-c` 是**整体覆盖**语义：直接写只含我们路径的数组会把用户自己配的 skill 全顶掉。
+    /// 所以这里先**读**用户 `config.toml` 的既有 `skills.config`，与我们的路径合并去重，
+    /// 再整体传回去——全程只读不回写，用户的配置文件一个字节都不动。
+    ///
+    /// 两条防御（缺一都会伤到用户）：
+    /// 1. `skill_paths` 全空时返回 `None`，**连读都不读**——本次不挂载就完全不碰这项配置；
+    /// 2. 既有 `skills.config` 不是数组时直接报错，而不是静默改写成我们认为对的形状。
+    fn skill_config_override_from_path(
+        config_path: Option<&Path>,
+        skill_paths: &[String],
+    ) -> Result<Option<String>> {
+        if skill_paths.iter().all(|path| path.trim().is_empty()) {
+            return Ok(None);
+        }
+        let mut entries = if let Some(path) = config_path.filter(|path| path.is_file()) {
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("failed to read Codex config {}", path.display()))?;
+            let root = content
+                .parse::<toml::Value>()
+                .with_context(|| format!("failed to parse Codex config {}", path.display()))?;
+            match root.get("skills").and_then(|skills| skills.get("config")) {
+                Some(toml::Value::Array(existing)) => existing.clone(),
+                Some(_) => {
+                    return Err(anyhow!(
+                        "Codex config {} has non-array skills.config",
+                        path.display()
+                    ));
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut seen = entries
+            .iter()
+            .filter_map(|entry| entry.get("path"))
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect::<HashSet<_>>();
+        for path in skill_paths
+            .iter()
+            .map(|path| path.trim())
+            .filter(|path| !path.is_empty())
+        {
+            if !seen.insert(path.to_string()) {
+                continue;
+            }
+            entries.push(toml::Value::Table(toml::map::Map::from_iter([
+                ("path".to_string(), toml::Value::String(path.to_string())),
+                ("enabled".to_string(), toml::Value::Boolean(true)),
+            ])));
+        }
+
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "skills.config={}",
+            toml::Value::Array(entries)
+        )))
+    }
+
+    /// 把内置 skill 根目录挂进本次 Codex 会话。失败不阻断启动，但必须留下告警——
+    /// 静默失败的表现是「skill 莫名其妙没了」，没有任何线索可查。
+    fn push_skill_config_override(args: &mut Vec<String>, skill_paths: &[String]) {
+        let config_path = Self::real_codex_home().map(|home| home.join("config.toml"));
+        match Self::skill_config_override_from_path(config_path.as_deref(), skill_paths) {
+            Ok(Some(override_value)) => {
+                args.push("-c".to_string());
+                args.push(override_value);
+            }
+            Ok(None) => {}
+            Err(error) => warn!(
+                "codex: failed to build skills.config override, bundled skills will be unavailable this session: {error:#}"
+            ),
+        }
+    }
+
     /// 注入 `tui.terminal_title`：让 Codex 把会话 thread-id 写进终端标题（OSC 序列），
     /// CC-Panes 从 PTY 输出中解析它获得确定性 resume id（替代扫目录猜测）。
     /// 保留默认观感项（activity + project），thread-id 追加在末尾。
@@ -360,6 +452,19 @@ impl CodexAdapter {
         if !Self::merge_trusted_projects(&mut document, path, &trust_keys)? {
             return Ok(false);
         }
+        // 首次改动前留底：trust 是持久改变用户安全边界的写入，对齐
+        // stale MCP 迁移路径的备份纪律（.bak 已存在则不覆盖——保留最早状态）
+        if !content.trim().is_empty() {
+            let backup_path = Self::sibling_path_with_suffix(path, ".bak");
+            if !backup_path.exists() {
+                fs::copy(path, &backup_path).with_context(|| {
+                    format!(
+                        "failed to write Codex config backup {}",
+                        backup_path.display()
+                    )
+                })?;
+            }
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!(
@@ -393,6 +498,7 @@ impl CodexAdapter {
         let mut changed = false;
         for trust_key in trust_keys {
             if let Some(project) = projects.get_mut(trust_key) {
+                let project_is_inline = project.is_inline_table();
                 let project = project.as_table_like_mut().ok_or_else(|| {
                     anyhow!(
                         "Codex config {} has a non-table project entry for {trust_key}",
@@ -401,7 +507,7 @@ impl CodexAdapter {
                 })?;
                 // An existing value, including explicit `untrusted`, is a user decision.
                 if !project.contains_key("trust_level") {
-                    project.insert("trust_level", toml_edit::value("trusted"));
+                    project.insert("trust_level", Self::trusted_value(project_is_inline));
                     changed = true;
                 }
                 continue;
@@ -414,6 +520,20 @@ impl CodexAdapter {
         Ok(changed)
     }
 
+    /// CC-Panes 写入的 trust 值带行内注释标记，供 `cleanup_user_injections`
+    /// 识别归属——这是唯一持久改变用户 codex 安全边界的写入，必须可回收。
+    /// inline table 内不允许注释（TOML 语法），inline 形态下不打标记，
+    /// 清理时保守跳过。
+    fn trusted_value(inline: bool) -> Item {
+        let mut value = toml_edit::Value::from("trusted");
+        if !inline {
+            value
+                .decor_mut()
+                .set_suffix(format!(" # {CCPANES_TRUST_MARKER}"));
+        }
+        Item::Value(value)
+    }
+
     fn new_trusted_project_item(inline: bool) -> Item {
         if inline {
             let mut table = toml_edit::InlineTable::new();
@@ -421,9 +541,88 @@ impl CodexAdapter {
             Item::Value(toml_edit::Value::InlineTable(table))
         } else {
             let mut table = toml_edit::Table::new();
-            table.insert("trust_level", toml_edit::value("trusted"));
+            table.insert("trust_level", Self::trusted_value(false));
             Item::Table(table)
         }
+    }
+
+    /// trust_level 值是否带 CC-Panes 归属标记（行内注释）。
+    fn is_ccpanes_marked_item(item: &Item) -> bool {
+        item.as_value()
+            .map(|value| value.decor().suffix())
+            .and_then(|suffix| suffix.and_then(|raw| raw.as_str()))
+            .map(|suffix| suffix.contains(CCPANES_TRUST_MARKER))
+            .unwrap_or(false)
+    }
+
+    /// 供 WSL 卸载清理复用：对任意 config.toml（含 `\\wsl.localhost\...` UNC）
+    /// 执行与宿主 `cleanup_user_injections` 同口径的回收。
+    /// WSL 侧 trust 注入（`ensure_yolo_wsl_project_trust`）写的就是这份标记，
+    /// 注入面与清理面必须对称。
+    pub fn cleanup_user_injections_at(path: &Path) -> Result<bool> {
+        Self::remove_ccpanes_injections_at(path)
+    }
+
+    /// 卸载清理：移除带标记的 trust 条目 + 签名匹配的 ccpanes MCP 段。
+    /// 只认自己的标记/签名，用户手写的 trust 与同名段一律不碰。
+    fn remove_ccpanes_injections_at(path: &Path) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("failed to read Codex config {}", path.display()))?;
+        let mut document = content
+            .parse::<DocumentMut>()
+            .with_context(|| format!("failed to parse Codex config {}", path.display()))?;
+
+        let mut changed = false;
+        if let Some(projects) = document
+            .get_mut("projects")
+            .and_then(Item::as_table_like_mut)
+        {
+            let keys = projects
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .collect::<Vec<_>>();
+            for key in keys {
+                let Some(project) = projects.get_mut(&key).and_then(Item::as_table_like_mut) else {
+                    continue;
+                };
+                let marked = project
+                    .get("trust_level")
+                    .map(Self::is_ccpanes_marked_item)
+                    .unwrap_or(false);
+                if !marked {
+                    continue;
+                }
+                project.remove("trust_level");
+                changed = true;
+                if project.is_empty() {
+                    projects.remove(&key);
+                }
+            }
+        }
+
+        let stale_mcp = document
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("ccpanes"))
+            .map(Self::is_stale_global_ccpanes_mcp_config)
+            .unwrap_or(false);
+        if stale_mcp {
+            if let Some(servers) = document
+                .get_mut("mcp_servers")
+                .and_then(Item::as_table_like_mut)
+            {
+                servers.remove("ccpanes");
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return Ok(false);
+        }
+        Self::write_file_via_temp_rename(path, &document.to_string())?;
+        Ok(true)
     }
 
     fn host_project_trust_key(project_path: &str) -> String {
@@ -529,7 +728,7 @@ impl CodexAdapter {
     ) -> Option<(PathBuf, String, PathBuf)> {
         let script = r#"cfg="${CODEX_HOME:-$HOME/.codex}/config.toml"
 mkdir -p "$(dirname "$cfg")" || exit 1
-target="$1"
+target="$CCPANES_TRUST_TARGET"
 case "$target" in
   "~"|"~/") target="$HOME" ;;
   "~/"*) target="$HOME/${target:2}" ;;
@@ -537,26 +736,21 @@ esac
 cd -- "$target" || exit 1
 cwd="$(pwd -P)" || exit 1
 printf '%s\n%s\n%s\n' "$(wslpath -w "$cfg")" "$cwd" "$(wslpath -w "$cwd/.git")""#;
-        let output = crate::no_window_command(&wsl_path.to_string_lossy())
-            .args([
-                "-d",
-                distro,
-                "bash",
-                "-lc",
-                script,
-                "ccpanes-auto-trust",
-                project_path,
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
+        let output = crate::run_wsl_script_via_stdin(
+            wsl_path,
+            distro,
+            script,
+            &[("CCPANES_TRUST_TARGET", project_path)],
+        )?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut lines = stdout.lines().map(|line| line.trim_end_matches('\r'));
         let config_path = PathBuf::from(lines.next()?);
         let project_path = lines.next()?.to_string();
         let dot_git_path = PathBuf::from(lines.next()?);
+        // argv 时代的坏数据形态是「exit 0 + 空行」——空值必须视为失败
+        if config_path.as_os_str().is_empty() || project_path.is_empty() {
+            return None;
+        }
         Some((config_path, project_path, dot_git_path))
     }
 
@@ -733,13 +927,7 @@ printf '%s\n%s\n%s\n' "$(wslpath -w "$cfg")" "$cwd" "$(wslpath -w "$cwd/.git")""
     #[cfg(windows)]
     fn resolve_wsl_codex_config_windows_path(wsl_path: &Path, distro: &str) -> Option<PathBuf> {
         let script = r#"cfg="${CODEX_HOME:-$HOME/.codex}/config.toml"; [ -f "$cfg" ] || exit 0; wslpath -w "$cfg""#;
-        let output = crate::no_window_command(&wsl_path.to_string_lossy())
-            .args(["-d", distro, "bash", "-lc", script])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
+        let output = crate::run_wsl_script_via_stdin(wsl_path, distro, script, &[])?;
         let win = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if win.is_empty() {
             None
@@ -974,8 +1162,9 @@ printf '%s\n%s\n%s\n' "$(wslpath -w "$cfg")" "$cwd" "$(wslpath -w "$cwd/.git")""
     fn write_hooks_json(project_path: &Path, value: &serde_json::Value) -> Result<()> {
         let codex_dir = Self::project_codex_dir(project_path);
         fs::create_dir_all(&codex_dir)?;
-        fs::write(
-            Self::hooks_path(project_path),
+        // 原子写：并发/中断下不留半截 JSON（对齐用户全局路径的纪律）
+        crate::fs_atomic::write_atomic(
+            &Self::hooks_path(project_path),
             serde_json::to_string_pretty(value)?,
         )?;
         Ok(())
@@ -1065,8 +1254,9 @@ printf '%s\n%s\n%s\n' "$(wslpath -w "$cfg")" "$cwd" "$(wslpath -w "$cwd/.git")""
     fn write_config_toml(project_path: &Path, value: &toml::Value) -> Result<()> {
         let codex_dir = Self::project_codex_dir(project_path);
         fs::create_dir_all(&codex_dir)?;
-        fs::write(
-            Self::config_path(project_path),
+        // 原子写：并发/中断下不留半截 TOML（对齐用户全局路径的纪律）
+        crate::fs_atomic::write_atomic(
+            &Self::config_path(project_path),
             toml::to_string_pretty(value)?,
         )?;
         Ok(())
@@ -1241,6 +1431,18 @@ impl Default for CodexAdapter {
 }
 
 impl CliToolAdapter for CodexAdapter {
+    fn cleanup_user_injections(&self) -> Result<Vec<PathBuf>> {
+        let Some(home) = Self::real_codex_home() else {
+            return Ok(Vec::new());
+        };
+        let path = home.join("config.toml");
+        if Self::remove_ccpanes_injections_at(&path)? {
+            Ok(vec![path])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn info(&self) -> &CliToolInfo {
         &self.info
     }
@@ -1388,6 +1590,9 @@ impl CliToolAdapter for CodexAdapter {
 
         Self::push_mcp_isolation_overrides(&mut args, ctx);
 
+        // CC-Panes 内置 skill 按会话挂载（与用户既有 skills.config 合并去重，不回写配置）
+        Self::push_skill_config_override(&mut args, &ctx.skill_mount_paths);
+
         // 标题带 thread-id：resume 与新会话都注入（resume 后活跃线程 id 同样经标题回报）
         Self::push_terminal_title_override(&mut args);
 
@@ -1522,6 +1727,7 @@ mod tests {
             shared_mcp_urls: HashMap::new(),
             allowed_mcp_server_ids: Vec::new(),
             disable_unlisted_mcp_servers: false,
+            skill_mount_paths: Vec::new(),
         }
     }
 
@@ -2002,6 +2208,85 @@ url = "https://example.com/mcp"
     }
 
     #[test]
+    fn trust_prewrite_marks_entries_and_backs_up_existing_config() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let original = "model = \"gpt-5\"\n";
+        fs::write(&config_path, original).unwrap();
+
+        assert!(CodexAdapter::prewrite_trusted_projects_at(
+            &config_path,
+            &["/workspace/project".to_string()],
+            true,
+        )
+        .unwrap());
+
+        let written = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            written.contains("managed by cc-panes"),
+            "trust entry must carry ownership marker: {written}"
+        );
+        // 首次改动前留底，且留的是改动前的原文
+        let backup = fs::read_to_string(dir.path().join("config.toml.bak")).unwrap();
+        assert_eq!(backup, original);
+
+        // 再跑一次不重复备份（.bak 保留最早状态）
+        assert!(!CodexAdapter::prewrite_trusted_projects_at(
+            &config_path,
+            &["/workspace/project".to_string()],
+            true,
+        )
+        .unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml.bak")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_only_marked_trust_entries() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        // 用户手写的 trust（无标记）+ CC-Panes 写入的 trust（经 prewrite 带标记）
+        fs::write(
+            &config_path,
+            "[projects.\"/workspace/user-own\"]\ntrust_level = \"trusted\"\n",
+        )
+        .unwrap();
+        assert!(CodexAdapter::prewrite_trusted_projects_at(
+            &config_path,
+            &["/workspace/ccpanes-added".to_string()],
+            true,
+        )
+        .unwrap());
+
+        assert!(CodexAdapter::remove_ccpanes_injections_at(&config_path).unwrap());
+
+        let parsed = fs::read_to_string(&config_path)
+            .unwrap()
+            .parse::<toml::Value>()
+            .unwrap();
+        let projects = parsed
+            .get("projects")
+            .and_then(toml::Value::as_table)
+            .unwrap();
+        assert_eq!(
+            projects["/workspace/user-own"]["trust_level"].as_str(),
+            Some("trusted"),
+            "user-owned trust must survive cleanup"
+        );
+        assert!(
+            !projects.contains_key("/workspace/ccpanes-added"),
+            "cc-panes trust entry must be removed entirely"
+        );
+
+        // 幂等：无残留可清时返回 false 且文件不动
+        let before = fs::read_to_string(&config_path).unwrap();
+        assert!(!CodexAdapter::remove_ccpanes_injections_at(&config_path).unwrap());
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), before);
+    }
+
+    #[test]
     fn wsl_trust_keys_follow_codex_worktree_gitdir_resolution() {
         let cwd = "/mnt/d/04_workspace_rust/cc-book-wt-trust";
 
@@ -2269,5 +2554,101 @@ bearer_token_env_var = "USER_TOKEN"
         // 不支持的事件 reason 应非空
         let reason = a.unsupported_cc_pane_event_reason(&CcPaneEvent::TurnEnd);
         assert!(reason.is_some() && !reason.unwrap().is_empty());
+    }
+
+    /// 唯一临时目录：cc-cli-adapters 没有 uuid 依赖，用 pid + 单调计数即可。
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// 本次不挂载时必须**连读都不读**用户配置，更不能产出覆盖值——
+    /// 否则「关闭内置 skill」反而会去改用户的 skills.config。
+    #[test]
+    fn empty_skill_mount_does_not_read_or_override_customer_config() {
+        let override_value =
+            CodexAdapter::skill_config_override_from_path(Some(Path::new("/nonexistent")), &[])
+                .expect("empty mount must not error");
+        assert!(override_value.is_none());
+
+        let blank = vec!["".to_string(), "   ".to_string()];
+        assert!(
+            CodexAdapter::skill_config_override_from_path(None, &blank)
+                .unwrap()
+                .is_none(),
+            "whitespace-only paths count as no mount"
+        );
+    }
+
+    #[test]
+    fn skill_config_override_merges_existing_user_entries() {
+        let dir = unique_test_dir("ccpanes-skillcfg");
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        fs::write(
+            &config,
+            "[[skills.config]]\npath = \"/user/own/skills\"\nenabled = true\n",
+        )
+        .unwrap();
+
+        let value = CodexAdapter::skill_config_override_from_path(
+            Some(&config),
+            &["/ccpanes/builtin/skills".to_string()],
+        )
+        .unwrap()
+        .expect("expected an override");
+
+        let parsed: toml::Value = value
+            .strip_prefix("skills.config=")
+            .map(|raw| format!("config={raw}"))
+            .map(|doc| doc.parse().expect("parse merged skills.config"))
+            .unwrap();
+        let entries = parsed["config"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "user entry must survive the merge");
+        let paths: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.get("path"))
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert!(paths.contains(&"/user/own/skills"));
+        assert!(paths.contains(&"/ccpanes/builtin/skills"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 重复挂载同一路径不应产生重复条目（幂等）。
+    #[test]
+    fn skill_config_override_dedupes_repeated_paths() {
+        let value = CodexAdapter::skill_config_override_from_path(
+            None,
+            &[
+                "/ccpanes/builtin/skills".to_string(),
+                "/ccpanes/builtin/skills".to_string(),
+            ],
+        )
+        .unwrap()
+        .expect("expected an override");
+        assert_eq!(value.matches("/ccpanes/builtin/skills").count(), 1);
+    }
+
+    /// 用户把 skills.config 写成了非数组 → 明确报错，不静默改写别人的配置。
+    #[test]
+    fn skill_config_override_rejects_non_array_config() {
+        let dir = unique_test_dir("ccpanes-skillbad");
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        fs::write(&config, "[skills]\nconfig = \"oops\"\n").unwrap();
+
+        let result = CodexAdapter::skill_config_override_from_path(
+            Some(&config),
+            &["/ccpanes/builtin/skills".to_string()],
+        );
+        assert!(result.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

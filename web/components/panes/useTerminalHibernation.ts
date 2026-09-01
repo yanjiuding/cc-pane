@@ -1,15 +1,20 @@
+import {
+  inputBlocksHibernation,
+  useTerminalInputActivityStore,
+} from "@/stores/useTerminalInputActivityStore";
 import { useCallback, useEffect, useRef } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { SerializeAddon } from "@xterm/addon-serialize";
 
 import { getErrorMessage } from "@/utils";
 import { terminalService } from "@/services/terminalService";
-import type { TerminalReplaySnapshot } from "@/services/terminalService";
+import type { TerminalRecoverySnapshot } from "@/types";
 import { replayAttachedSession } from "./terminalReplay";
 import {
   createTerminalBackgroundLifecycle,
   type TerminalBackgroundLifecycle,
 } from "./terminalBackgroundLifecycle";
+import { captureAndUploadCheckpoint } from "./terminalCheckpointUpload";
 import {
   createHibernatedTerminalState,
   type HibernatedTerminalState,
@@ -74,6 +79,15 @@ export function useTerminalHibernation({
     if (!term || !sessionId || !serialize || hibernatedStateRef.current) return;
     // 重连中 / 已断开的 SSH 视图不休眠：doReconnect 持有 term 引用，销毁会竞态。
     if (isReconnectingRef.current || isDisconnectedRef.current) return;
+    // 轴1 输入豁免（docs/78 归段设计）：落在忙碌段的近期输入是**草稿**——
+    // 用户正在给一个干活中的 agent 写东西，休眠会把没提交的输入连带 xterm
+    // 一起序列化掉。waitingInput 段的输入是「已答完那个问题」，不豁免——
+    // 否则确认过一次权限的会话永远不休眠。跳过本次即可：定时器下轮再判。
+    const inputEntry = useTerminalInputActivityStore.getState().getEntry(sessionId);
+    if (inputBlocksHibernation(inputEntry)) {
+      debugLog("hibernate.skipped.input-active", { sessionId });
+      return;
+    }
 
     let base: string;
     try {
@@ -82,6 +96,13 @@ export function useTerminalHibernation({
       debugLog("hibernate.serialize.failed", { error: getErrorMessage(error) });
       return;
     }
+    // M3b-2 触发点①：休眠 Tier2，serialize 已在手，fire-and-forget 上传（不阻塞
+    // 休眠）。照片必须是拼接积压**之前**的产物——积压是尚未写入 xterm 的字节，
+    // 不属于「seq ≤ anchor 的渲染效果」；有积压时 seq 记账已失效，内部自动 skip。
+    void captureAndUploadCheckpoint(sessionId, term, serialize, {
+      reason: "hibernate-tier2",
+      snapshotAnsi: base,
+    });
     // 休眠时点的积压排在 serialize 产物之后（都是成品 VT 流，直接拼接保序）。
     // 积压已溢出（带缺口）时不可入基底——整体作废，唤醒改走 snapshot。
     const backlogOverflowed = hiddenWriteBufferRef.current?.didOverflow() ?? false;
@@ -134,14 +155,27 @@ export function useTerminalHibernation({
     (visible: boolean) => {
       // 回调走 ref 蹦床：本函数在每次 render 被调用，notifyVisibility 幂等。
       backgroundLifecycleRef.current ??= createTerminalBackgroundLifecycle({
-        onTier1: () => rendererControllerRef.current?.suspendWebgl("background"),
+        onTier1: () => {
+          rendererControllerRef.current?.suspendWebgl("background");
+          // M3b-2 触发点②：隐藏 5min 边沿补拍——xterm 还活着，休眠（Tier2）
+          // 还有 25min 才到，先抢一张。守卫（无锚点/去抖/无实例）在内部。
+          const checkpointSessionId = currentSessionIdRef.current;
+          if (checkpointSessionId) {
+            void captureAndUploadCheckpoint(
+              checkpointSessionId,
+              terminalInstanceRef.current,
+              serializeAddonRef.current,
+              { reason: "hidden-tier1-edge" },
+            );
+          }
+        },
         onTier1Restore: () => rendererControllerRef.current?.resumeWebgl("foreground"),
         onTier2: () => hibernateNowRef.current(),
         onTier2Restore: () => wakeFromHibernationRef.current(),
       });
       backgroundLifecycleRef.current.notifyVisibility(visible);
     },
-    [rendererControllerRef],
+    [currentSessionIdRef, rendererControllerRef, serializeAddonRef, terminalInstanceRef],
   );
 
   // 组件级定时器随卸载销毁（React 19 dev 双挂载下重建无害：notifyVisibility 幂等）。
@@ -275,8 +309,10 @@ interface ReplayAttachOrWakeOptions {
   sessionId: string;
   /** 休眠唤醒交接；普通 attach 传 null。 */
   wake: HibernatedTerminalState | null;
-  getReplaySnapshot: (sessionId: string) => Promise<TerminalReplaySnapshot | null>;
+  getRecoverySnapshot: (sessionId: string) => Promise<TerminalRecoverySnapshot | null>;
   renderTerminalData: (data: string) => string;
+  /** photo 管道渲染：只剥 SGR 背景色，不做 alt-screen 剥离（见 stripSgrBackgroundColors）。 */
+  renderCheckpointData: (data: string) => string;
   writeTerminalData: (data: string) => Promise<void>;
   syncTrackedBufferType: (reason: string) => void;
   showReconnectHint: boolean;
@@ -288,8 +324,9 @@ export async function replayAttachOrWake({
   term,
   sessionId,
   wake,
-  getReplaySnapshot,
+  getRecoverySnapshot,
   renderTerminalData,
+  renderCheckpointData,
   writeTerminalData,
   syncTrackedBufferType,
   showReconnectHint,
@@ -299,11 +336,14 @@ export async function replayAttachOrWake({
     await replayAttachedSession({
       term,
       sessionId,
-      getReplaySnapshot,
+      getRecoverySnapshot,
+      // 双管道（裁决 B）：delta 过 renderTerminalData；photo 是成品 VT，
+      // 只过 renderCheckpointData（剥背景色，不剥 alt-screen）。
       writeData: (data) => {
         const renderedData = renderTerminalData(data);
         return renderedData ? writeTerminalData(renderedData) : Promise.resolve();
       },
+      writeCheckpointData: (data) => writeTerminalData(renderCheckpointData(data)),
       syncTrackedBufferType,
       debugLog,
     });

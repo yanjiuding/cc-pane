@@ -8,7 +8,6 @@ import {
   PanelLeftClose,
   PanelRight,
   PanelRightClose,
-  Settings,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -23,7 +22,6 @@ import {
 import {
   useActivityBarStore,
   useBorderlessStore,
-  useDialogStore,
   useRightDockStore,
   useWorkspacesStore,
 } from "@/stores";
@@ -57,7 +55,6 @@ export default function TitleBar({ workspaceName }: TitleBarProps) {
   const sidebarVisible = useActivityBarStore((s) => s.sidebarVisible);
   const toggleSidebar = useActivityBarStore((s) => s.toggleSidebar);
   const rightDockVisible = useRightDockStore((s) => s.visible);
-  const rightDockWidth = useRightDockStore((s) => s.width);
   const toggleRightDock = useRightDockStore((s) => s.toggleVisible);
   const aiPanelUnreadCount = useAiPanelStore((s) => s.unreadPanelIds.length);
   const workspaces = useWorkspacesStore((s) => s.workspaces);
@@ -65,7 +62,6 @@ export default function TitleBar({ workspaceName }: TitleBarProps) {
   const expandedProjectId = useWorkspacesStore((s) => s.expandedProjectId);
   const expandWorkspace = useWorkspacesStore((s) => s.expandWorkspace);
   const expandProject = useWorkspacesStore((s) => s.expandProject);
-  const openSettings = useDialogStore((s) => s.openSettings);
   const {
     closeWindow,
     minimizeWindow,
@@ -88,8 +84,7 @@ export default function TitleBar({ workspaceName }: TitleBarProps) {
 
   return (
     <div
-      className="relative flex items-center h-[44px] shrink-0 select-none z-10"
-      data-right-dock-divider={rightDockVisible ? "visible" : undefined}
+      className="shape-chrome relative flex items-center h-[44px] shrink-0 select-none z-10"
       data-tauri-drag-region=""
       style={{
         paddingLeft: isMac ? 78 : 12,
@@ -109,15 +104,6 @@ export default function TitleBar({ workspaceName }: TitleBarProps) {
           background: "var(--app-titlebar-highlight)",
         }}
       />
-
-      {/* 右坞分隔线延伸：与面板左边框对齐，视觉上贯通顶栏 */}
-      {rightDockVisible && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute top-0 bottom-0 w-px"
-          style={{ right: rightDockWidth, background: "var(--app-border)" }}
-        />
-      )}
 
       {/* 中间：居中应用名（纯装饰，点击穿透到拖拽区） */}
       <div
@@ -292,18 +278,6 @@ export default function TitleBar({ workspaceName }: TitleBarProps) {
             />
           )}
         </IconTooltipButton>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              aria-label={t("settings", { defaultValue: "Settings" })}
-              className="w-[32px] h-[28px] mr-1 flex items-center justify-center rounded-[4px] transition-colors duration-[var(--dur-fast)] text-[var(--app-text-secondary)] hover:bg-[var(--app-hover)]"
-              onClick={openSettings}
-            >
-              <Settings className="w-[13px] h-[13px]" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">{t("settings", { defaultValue: "Settings" })}</TooltipContent>
-        </Tooltip>
       </div>
 
       {/* 窗口控件（macOS 使用原生红绿灯，不需要自定义按钮） */}

@@ -7,17 +7,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { info as logInfo } from "@tauri-apps/plugin-log";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { terminalService, historyService, sessionRestoreService } from "@/services";
+import { terminalService, sessionRestoreService, getRecoverySnapshot } from "@/services";
 import { ensureListeners, isSessionClaimedError } from "@/services/terminalService";
 import { isTauriRuntime } from "@/services/runtime";
 import { getErrorMessage, toTerminalLaunchError } from "@/utils";
 import type { TerminalLaunchError } from "@/types";
-import { pickCreateSessionResumeId } from "./terminalResume";
+import {
+  clearColdReplayOutputOnFailure,
+  pickCreateSessionResumeId,
+  replayColdRestoreOutput,
+} from "./terminalResume";
 import type { TerminalHiddenWriteBuffer } from "./terminalHiddenWriteBuffer";
 import {
   bindTerminalSessionCallbacks,
   createHiddenWriteFlusher,
   createTerminalExitHandler,
+  restoreVisibleTerminalView,
   type PendingSessionExit,
 } from "./terminalSessionBinding";
 import { devDebugLog } from "@/utils/devLogger";
@@ -36,6 +41,15 @@ import {
   useWallpaperStore,
 } from "@/stores";
 import { isDragging } from "@/stores/splitDragState";
+import { createTerminalSlotHolder } from "@/lib/terminalSlot";
+import { startLaunchBackfillIfNeeded } from "./terminalLaunchBackfill";
+import type { ViewRole } from "@/stores/useTabViewStateStore";
+import {
+  useAggregateVisibilitySubscription,
+  useDowngradeVisibility,
+  useViewVisibilityEdgeSubscription,
+  useViewVisibilityReaders,
+} from "./useDowngradeVisibility";
 import { replayAttachedSession } from "./terminalReplay";
 import { reconnectTerminalSession } from "./terminalReconnect";
 import { useTerminalAppearanceSync } from "./useTerminalAppearanceSync";
@@ -44,7 +58,7 @@ import {
   replayAttachOrWake,
   useTerminalHibernation,
 } from "./useTerminalHibernation";
-import { formatTerminalInitError } from "./terminalInitError";
+import { describeTerminalInitError } from "./terminalInitError";
 import { buildCursorPositionReport } from "./terminalCpr";
 import {
   buildKittyKeyboardProtocolReport,
@@ -53,7 +67,8 @@ import {
 import { resolveOscColorQuery } from "./terminalOscColor";
 import {
   createTerminalDataRenderer,
-  shouldKeepCliOutputInNormalBuffer,
+  resolveTerminalBufferMode,
+  stripSgrBackgroundColors,
   type TerminalDataRenderer,
 } from "./terminalBufferMode";
 import {
@@ -68,8 +83,8 @@ import { attachTerminalDomInputFallback } from "./terminalDomInputFallback";
 import { attachTerminalImeGuard, isLinuxWebKitImeEnvironment } from "./terminalImeGuard";
 import { isTerminalCopyShortcut, isTerminalPasteShortcut } from "./terminalKeyboard";
 import { isXtermFocusReportInput } from "./terminalFocusReport";
+import { attachTerminalTuiWheelMultiplier } from "./terminalTuiWheelMultiplier";
 import { createTerminalWriteFlowControl } from "./terminalWriteFlowControl";
-import { getCliInstallHint } from "./terminalCliInstallHint";
 import { resolveCliTool, resolveLaunchId, resolveRuntimeKind } from "./terminalLaunchIdentity";
 import { notifySessionClaimed } from "./terminalSessionNotices";
 import {
@@ -77,6 +92,7 @@ import {
   type TerminalLayoutRequestOptions,
   type TerminalLayoutScheduler,
 } from "./terminalLayoutScheduler";
+import { syncTerminalGeometry } from "./terminalSessionGeometry";
 import {
   createTerminalRendererController,
   type TerminalRendererController,
@@ -100,15 +116,16 @@ import { TERMINAL_FIT_ALL_EVENT } from "./terminalFitEvents";
 import { useTerminalContextMenuActions } from "./useTerminalContextMenuActions";
 import { useTerminalWheelZoom } from "./useTerminalWheelZoom";
 import { getCachedWindowsBuildNumber } from "./terminalWindows";
+import { createTerminalPathLinkIntegration } from "./terminalPathLinkRegistration";
 // 注意：resolveCliTool / resolveRuntimeKind / notifySessionClaimed 不从这里导入——
-// 它们在 0.11.8 阶段 A 已被拆到 terminalLaunchIdentity / terminalSessionNotices
-// （见上方 import）。本批抽 helpers 时一并搬过一份，合入时保留 main 的模块划分，
-// 避免同一函数两处定义。
+// 它们在 0.11.8 阶段 A 已被拆到 terminalLaunchIdentity / terminalSessionNotices。
 import {
   applyTerminalElementTheme,
   findLiveSavedSessionId,
   IS_MAC,
   normalizeTerminalCursorStyle,
+  repaintTerminalWhenVisible,
+  resolveNativeMenuBlock,
   setMacosTerminalNativeFocus,
   waitForTerminalFont,
   writeTerminalReply,
@@ -116,7 +133,6 @@ import {
 import "@xterm/xterm/css/xterm.css";
 
 import type { CliTool, CreateSessionRequest, SshConnectionInfo, TerminalRendererMode, TerminalThemeMode, WslLaunchInfo } from "@/types";
-
 const TERMINAL_DEBUG = import.meta.env.DEV;
 const IS_WINDOWS = typeof navigator !== "undefined" && navigator.platform.startsWith("Win");
 const WEBGL_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -129,14 +145,17 @@ interface TerminalViewProps {
   /** A remount after a failed launch must not reuse the failed attempt's identity. */
   launchAttempt?: number;
   projectPath: string;
-  /** Whether this tab is the selected tab in its panel and is visible on screen. */
-  isVisible?: boolean;
-  /** Whether this terminal belongs to the currently focused pane. */
-  isActive: boolean;
-  /** Whether this terminal belongs to the current top-level layout. */
+  /**
+   * Whether this terminal belongs to the current top-level layout.
+   * 独立于可见性单源的 layout 级判据（后台布局的延迟恢复语义靠它，store
+   * 三档不表达「为什么不可见」）。
+   */
   layoutActive?: boolean;
   /** False for read-only/shared PTY mirrors that must only fit their local xterm view. */
   drivesBackendPty?: boolean;
+  /** Canvas mirror geometry and local zoom controls. */
+  resizeBackendPty?: boolean; layoutFitKey?: string | number;
+  initialTerminalFontSize?: number; terminalZoomPersistenceKey?: string;
   workspaceName?: string;
   providerId?: string;
   modelId?: string;
@@ -166,6 +185,23 @@ interface TerminalViewProps {
   paneId?: string;
   /** Tab id used to clear restoring state after recovery finishes. */
   tabId?: string;
+  /**
+   * 可见性聚合的归属键（docs/78）。降档/休眠读它去查
+   * useTabViewStateStore.aggregate —— 判据是「任一视图可见」，不是本视图可见。
+   *
+   * 与 tabId 分开：tabId 会被 findTabAcrossLayouts / updateTerminalLaunchId 当作
+   * 真标签 id 用，而 SelfChat 之类的视图没有 tab，owner 却必须有。
+   * 不传（如星标镜像）= 本视图不注册降档。
+   */
+  visibilityOwnerId?: string;
+  /** 本视图在可见性单源里的角色（默认 primary）。双写断言按 role 取本视图条目。 */
+  viewRole?: ViewRole;
+  /**
+   * tab 内 leaf 焦点路由（分屏终端专用）：store 的 active 是 tab 级，同一 tab
+   * 的多个 leaf 必须再按此 prop 分焦点——否则分屏多 leaf 同时获焦、同时触发
+   * WebGL 恢复。不传（弹窗/SelfChat/镜像等单 leaf 视图）= true。
+   */
+  leafFocused?: boolean;
   onRestoreLaunchState?: (state: RestoreLaunchState) => void;
   onLaunchError?: (error: TerminalLaunchError) => void;
   onSessionCreated: (sessionId: string) => void;
@@ -183,10 +219,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
   function TerminalView(props, ref) {
     const { t } = useTranslation("panes");
     const drivesBackendPty = props.drivesBackendPty ?? true;
-    const readOnlyRef = useRef(Boolean(props.readOnly));
+    const readOnlyRef = useRef(Boolean(props.readOnly)); const resizeBackendPtyRef = useRef(Boolean(props.resizeBackendPty));
     const isDark = useThemeStore((s) => s.isDark);
     const terminalThemeMode = useSettingsStore((s): TerminalThemeMode => s.settings?.terminal.themeMode ?? "followApp");
-    const terminalFontSize = useSettingsStore((s) => normalizeTerminalFontSize(s.settings?.terminal.fontSize));
+    const configuredTerminalFontSize = useSettingsStore((s) => normalizeTerminalFontSize(s.settings?.terminal.fontSize));
     const terminalFontFamily = useSettingsStore((s) => normalizeTerminalFontFamily(s.settings?.terminal.fontFamily));
     const terminalCursorStyle = useSettingsStore((s) => normalizeTerminalCursorStyle(s.settings?.terminal.cursorStyle));
     const terminalCursorBlink = useSettingsStore((s) => s.settings?.terminal.cursorBlink ?? false);
@@ -196,6 +232,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
     const wallpaperTerminalAlpha = useWallpaperStore((s) =>
       s.resolved !== null && s.assetUrl !== null ? s.resolved.terminalOpacity : 1,
     );
+    const wallpaperTransparencyRequired = wallpaperTerminalAlpha < 1;
     const terminalTheme = useMemo(
       () => getTerminalTheme(isDark, terminalThemeMode, wallpaperTerminalAlpha),
       [isDark, terminalThemeMode, wallpaperTerminalAlpha],
@@ -207,6 +244,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       [terminalTheme, wallpaperTerminalAlpha],
     );
     const terminalRef = useRef<HTMLDivElement>(null);
+    const terminalFontSize = useTerminalWheelZoom(terminalRef, configuredTerminalFontSize, { initialFontSize: props.initialTerminalFontSize, persistenceKey: props.terminalZoomPersistenceKey });
+    const terminalFontSizeRef = useRef(terminalFontSize);
+    terminalFontSizeRef.current = terminalFontSize;
     const terminalInstanceRef = useRef<Terminal | null>(null);
     const fitAddonRef = useRef<FitAddon | null>(null);
     const [terminalReady, setTerminalReady] = useState(false);
@@ -220,12 +260,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
     const onDataDisposableRef = useRef<IDisposable | null>(null);
     const resizeObserverRef = useRef<ResizeObserver | null>(null);
     const currentSessionIdRef = useRef<string | null>(null);
+    const geometryEpochRef = useRef(0); const markExplicitGeometryChange = useCallback(() => { geometryEpochRef.current += 1; }, []);
     // 本视图自己的订阅注销函数：同一会话可能被多个视图订阅（星标镜像），
     // 卸载时只能注销自己这份，绝不能按 sessionId 全量 detach（会灭掉其他视图）。
     const outputUnsubRef = useRef<(() => void) | null>(null);
     const exitUnsubRef = useRef<(() => void) | null>(null);
     const desyncUnsubRef = useRef<(() => void) | null>(null);
-    const wheelHandlerRef = useRef<((e: WheelEvent) => void) | null>(null);
     const pasteHandlerRef = useRef<((e: ClipboardEvent) => void) | null>(null);
     // 右键菜单"粘贴"入口：init 闭包里把 pasteTerminalPayload 暴露到这里。
     const pasteRequestRef = useRef<(() => void) | null>(null);
@@ -301,14 +341,15 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
     const debugInstanceIdRef = useRef(`term-${Math.random().toString(36).slice(2, 8)}`);
     const trackedBufferTypeRef = useRef<"unknown" | "normal" | "alternate">("unknown");
     const focusReportModeRef = useRef(false);
-    const lastWheelDecisionRef = useRef<string | null>(null);
     const lastDragFitAtRef = useRef(0);
-    const isActiveRef = useRef(props.isActive);
-    const isVisibleRef = useRef(props.isVisible ?? props.isActive);
     const layoutActiveRef = useRef(props.layoutActive ?? true);
     const hiddenWriteBufferRef = useRef<TerminalHiddenWriteBuffer | null>(null);
     const terminalRendererMode = useSettingsStore((s) => s.settings?.terminal.rendererMode ?? "auto");
     const effectiveCliTool = resolveCliTool(props.cliTool, props.launchClaude);
+    // 托管 CLI 共用透明表面；普通 shell 保留原生 ANSI 背景（如 vim）。
+    const transparentCliSurface = effectiveCliTool !== "none";
+    const transparentCliSurfaceRef = useRef(transparentCliSurface);
+    transparentCliSurfaceRef.current = transparentCliSurface;
     const resolveRendererMode = useCallback((mode: TerminalRendererMode) => {
       return resolveTerminalRendererModeForSession(mode, {
         cliToolId: effectiveCliTool,
@@ -332,8 +373,6 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         propSessionId: props.sessionId ?? null,
         sessionId: currentSessionIdRef.current ?? props.sessionId ?? null,
         cliTool: effectiveCliTool,
-        isActive: props.isActive,
-        isVisible: props.isVisible ?? props.isActive,
         layoutActive: props.layoutActive ?? true,
         renderer: rendererControllerRef.current?.getActiveRenderer() ?? null,
         xtermBuffer: terminalInstanceRef.current?.buffer.active.type ?? null,
@@ -341,30 +380,44 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       });
     }, [
       effectiveCliTool,
-      props.isActive,
-      props.isVisible,
       props.layoutActive,
       props.paneId,
       props.projectPath,
       props.sessionId,
       props.tabId,
     ]);
-    const keepCliOutputInNormalBuffer = shouldKeepCliOutputInNormalBuffer(effectiveCliTool);
-    // renderer 是**有状态**的（可能扣留跨 chunk 的不完整转义序列尾部），必须按终端实例
-    // 用 ref 持有——useMemo 可能被 React 丢弃重算，扣留的尾部会随之丢失。
-    //
-    // 销毁时不 flush 残留：写入残留得挂进 init 闭包的 cleanup（终端销毁时序红线），
-    // 且那时 xterm 正在 dispose，写入本就不安全。代价是会话结束时最多丢 32 字节的
-    // 不完整转义序列尾部（MAX_PARTIAL_TAIL_LENGTH 上限）——远好于动渲染生命周期。
+    const cliBufferModeOverrides = useSettingsStore(
+      (s) => s.settings?.terminal.cliBufferModes ?? null,
+    );
+    const keepCliOutputInNormalBuffer =
+      resolveTerminalBufferMode(effectiveCliTool, cliBufferModeOverrides) === "strip";
+    // renderer 会扣留跨 chunk 的不完整序列尾部，必须按终端实例持有；销毁时
+    // xterm 正在 dispose，不再 flush 最多 32 字节的残留。
     const terminalDataRendererRef = useRef<TerminalDataRenderer | null>(null);
+    // renderer 只建一次，探针通过 ref 读取最新 cliTool。
+    const effectiveCliToolProbeRef = useRef(effectiveCliTool);
+    effectiveCliToolProbeRef.current = effectiveCliTool;
     const renderTerminalData = useCallback((data: string) => {
-      terminalDataRendererRef.current ??= createTerminalDataRenderer();
+      terminalDataRendererRef.current ??= createTerminalDataRenderer({
+        // 常规运行中观测跨 chunk 重组后的真实 1049 命中；事件仅在切换时产生。
+        // 不走受 TERMINAL_DEBUG 门控的 debugLog。
+        onStrippedTransition: (transition) => {
+          console.info("[alt-screen-probe]", {
+            cliTool: effectiveCliToolProbeRef.current,
+            sessionId: currentSessionIdRef.current,
+            ...transition,
+          });
+        },
+      });
       return terminalDataRendererRef.current.render(data, {
         keepCliOutputInNormalBuffer,
         sessionId: currentSessionIdRef.current,
+        stripBackgroundColors: transparentCliSurfaceRef.current,
       });
     }, [keepCliOutputInNormalBuffer]);
-
+    // photo 成品 VT 只剥 SGR 背景色；二次剥 alt-screen 会破坏画面。
+    const renderCheckpointData = useCallback((data: string) =>
+      transparentCliSurfaceRef.current ? stripSgrBackgroundColors(data) : data, []);
     const syncTrackedBufferType = useCallback((reason: string) => {
       const current = terminalInstanceRef.current?.buffer.active.type;
       const next =
@@ -374,7 +427,6 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       if (trackedBufferTypeRef.current === next) return;
       const previous = trackedBufferTypeRef.current;
       trackedBufferTypeRef.current = next;
-      lastWheelDecisionRef.current = null;
       debugLog("buffer.changed", {
         reason,
         previousBuffer: previous,
@@ -412,31 +464,36 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       return layoutSchedulerRef.current?.flush(reason, options) ?? null;
     }, []);
 
-    const writeTerminalData = useCallback(async (
-      data: string,
-      onWritten?: () => void,
-    ) => {
+    const writeTerminalData = useCallback(async (data: string, onWritten?: () => void) => {
       const flowControl = writeFlowControlRef.current;
       if (!flowControl) {
         throw new Error("Terminal write flow control is not initialized");
       }
+      const terminalData = transparentCliSurfaceRef.current ? stripSgrBackgroundColors(data) : data;
       // WebGL 花屏诊断台录制钩子（未 arm 时为 no-op，见 utils/terminalCast）。
-      captureTerminalWrite(currentSessionIdRef.current ?? props.sessionId ?? "unknown", data);
-      await flowControl.write(data, onWritten);
+      captureTerminalWrite(currentSessionIdRef.current ?? props.sessionId ?? "unknown", terminalData);
+      await flowControl.write(terminalData, onWritten);
     }, [props.sessionId]);
 
-    /**
-     * 本终端当前是否值得渲染。后台标签页只是 `display: none` 仍保持挂载，
-     * 照单全收会让 N 个后台会话各压一份 parser + renderer 上主线程（docs/71 §3）。
-     */
-    const isRenderVisible = useCallback(
-      () => isVisibleRef.current && layoutActiveRef.current,
-      [],
+    // 本终端是否值得渲染 / tab 级焦点——单视图读侧（useViewVisibilityReaders）。
+    // 后台标签只是 display:none 仍挂载，照单全收会让 N 个后台会话各压一份
+    // parser + renderer 上主线程（docs/71 §3）。leaf 级焦点由 props.leafFocused
+    // 组合：`isViewActive() && (props.leafFocused ?? true)`。
+    const layoutOnlyFallback = useCallback(() => layoutActiveRef.current, []);
+    const { isRenderVisible, isViewActive } = useViewVisibilityReaders(
+      props.visibilityOwnerId,
+      props.viewRole,
+      layoutOnlyFallback,
+    );
+
+    const resolveDowngradeVisibility = useDowngradeVisibility(
+      props.visibilityOwnerId,
+      isRenderVisible,
     );
 
     /** desync 重同步闸门：置真期间实时输出改走积压，防 reset 抹掉快照外的新输出。 */
     const resyncInProgressRef = useRef(false);
-    const overflowResyncRef = useRef<(() => void) | null>(null);
+    const overflowResyncRef = useRef<(() => Promise<void>) | null>(null);
 
     const flushHiddenWrites = useMemo(
       () =>
@@ -453,14 +510,16 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
 
     const shouldRunWebglRecovery = useCallback(() => {
       const renderer = rendererControllerRef.current;
+      // 焦点类判定：store 的 active 是 tab 级，必须再按 leafFocused 分焦点，
+      // 否则分屏多 leaf 同时判获焦、同时跑 WebGL 恢复。
       return Boolean(
         IS_WINDOWS &&
         renderer?.getActiveRenderer() === "webgl" &&
-        isActiveRef.current &&
-        isVisibleRef.current &&
-        layoutActiveRef.current
+        isViewActive() &&
+        (props.leafFocused ?? true) &&
+        isRenderVisible()
       );
-    }, []);
+    }, [isRenderVisible, isViewActive, props.leafFocused]);
 
     const scheduleWebglRecovery = useCallback((reason: string, options: { forceRecreate?: boolean } = {}) => {
       if (!shouldRunWebglRecovery()) return;
@@ -536,18 +595,16 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       onSessionExitedRef.current = props.onSessionExited;
       onLaunchErrorRef.current = props.onLaunchError;
       onReconnectRef.current = props.onReconnect;
-      isActiveRef.current = props.isActive;
-      const wasRenderVisible = isRenderVisible();
-      isVisibleRef.current = props.isVisible ?? props.isActive;
       layoutActiveRef.current = props.layoutActive ?? true;
-      // 由隐藏转可见：把积压一次性补上。必须在两个 ref 都更新之后判定，
-      // 否则 flush 会走进"仍不可见"的分支被再次积压。
-      if (!wasRenderVisible && isRenderVisible()) {
-        flushHiddenWrites("visibility.gained");
-      }
+      // 积压补投两道防线（docs/78）：drain-on-push 管「可见性翻转与数据到达的
+      // 竞态」；store 单视图边沿订阅（useViewVisibilityEdgeSubscription）管
+      // 「静默会话本视图翻可见时的补投」。两者覆盖不同，删任一都丢字。
       // 后台分层降档（docs/71 §3.1）：5min 挂 WebGL，30min 休眠。幂等，可每次 render 调。
-      notifyVisibility(isRenderVisible());
-      readOnlyRef.current = Boolean(props.readOnly);
+      // 判据是「任一视图可见」而非「本视图可见」，见 resolveDowngradeVisibility。
+      // 注意本处只覆盖「自身 render 触发」的路径；别的视图变化（如切到星标页）
+      // 不会让本组件 render，那条边沿由下面的 store 订阅补上。
+      notifyVisibility(resolveDowngradeVisibility());
+      readOnlyRef.current = Boolean(props.readOnly); resizeBackendPtyRef.current = Boolean(props.resizeBackendPty);
       if (terminalInstanceRef.current) {
         terminalInstanceRef.current.options.disableStdin = Boolean(props.readOnly);
       }
@@ -555,6 +612,25 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         everHiddenRef.current = true;
       }
     });
+
+    useAggregateVisibilitySubscription(props.visibilityOwnerId, notifyVisibility);
+
+    // 单视图边沿补投积压并 refit；聚合边沿只负责降档/休眠。
+    useViewVisibilityEdgeSubscription(
+      props.visibilityOwnerId,
+      props.viewRole,
+      useCallback(
+        (visible: boolean) => {
+          if (!visible) return;
+          void restoreVisibleTerminalView({
+            flushHiddenWrites,
+            isRenderVisible,
+            scheduleRefit: () => layoutSchedulerRef.current?.schedule("view.visible-edge.refit", { allowInactive: true }),
+          });
+        },
+        [flushHiddenWrites, isRenderVisible],
+      ),
+    );
 
     useEffect(() => {
       const effectiveRendererMode = resolveRendererMode(terminalRendererMode);
@@ -566,11 +642,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
     // 壁纸透明需求翻转时重估渲染器（decideTerminalRenderer 经 provider 读到新值，
     // configure 按 reason 变化自动 disposeWebgl 降 DOM / 恢复）。依赖是布尔翻转，
     // 只在用户改设置/切工作空间时变化——不进入 resize/visibility/focus 等高频路径。
-    const wallpaperTransparencyRequired = wallpaperTerminalAlpha < 1;
     const effectiveCliToolRef = useRef(effectiveCliTool);
-    const wallpaperTransparencyRequiredRef = useRef(wallpaperTransparencyRequired);
     effectiveCliToolRef.current = effectiveCliTool;
-    wallpaperTransparencyRequiredRef.current = wallpaperTransparencyRequired;
     useEffect(() => {
       rendererControllerRef.current?.configure(terminalRendererModeRef.current);
     }, [wallpaperTransparencyRequired]);
@@ -589,6 +662,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         debugLog("layout-change.refit.schedule", { reason });
         layoutSchedulerRef.current?.schedule(`layout-change.${reason}`, {
           force: true,
+          // 隐藏也允许：布局变更时所有格子都要重排（含 display:none 的
+          // 非焦点格），否则切回时尺寸是旧的
           allowInactive: true,
         });
       };
@@ -597,10 +672,11 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         if (!layoutActiveRef.current) return;
         layoutSchedulerRef.current?.schedule("context-menu.fit-all", {
           force: true,
+          forceBackendSync: true,
+          // 隐藏也允许：用户显式要求全部重排，非焦点格一并处理
           allowInactive: true,
         });
       };
-
       window.addEventListener(TERMINAL_LAYOUT_CHANGED_EVENT, handleLayoutChanged);
       window.addEventListener(TERMINAL_FIT_ALL_EVENT, handleFitAll);
       return () => {
@@ -618,7 +694,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       desyncUnsubRef.current?.();
       desyncUnsubRef.current = null;
       // 换绑/重连时丢弃积压：上一会话的输出串进新会话会直接写坏画面。
-      hiddenWriteBufferRef.current?.reset();
+      hiddenWriteBufferRef.current?.reset(); // reset 内部一并退出全局预算分母
       // 同理丢弃上一会话挂起的 exit、重同步闸门与溢出恢复入口，防串到新会话。
       pendingExitDuringResyncRef.current = null;
       resyncInProgressRef.current = false;
@@ -680,12 +756,6 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       domInputFallbackRef.current = null;
       imeGuardRef.current?.dispose();
       imeGuardRef.current = null;
-
-      // Remove the wheel handler before disposing xterm.
-      if (wheelHandlerRef.current && terminalInstanceRef.current?.element) {
-        terminalInstanceRef.current.element.removeEventListener('wheel', wheelHandlerRef.current);
-        wheelHandlerRef.current = null;
-      }
       if (pasteHandlerRef.current && terminalInstanceRef.current?.textarea) {
         terminalInstanceRef.current.textarea.removeEventListener('paste', pasteHandlerRef.current, true);
         pasteHandlerRef.current = null;
@@ -704,11 +774,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       rendererControllerRef.current = null;
       fitAddonRef.current = null;
       serializeAddonRef.current = null;
-      writeFlowControlRef.current?.reset();
+      writeFlowControlRef.current?.dispose("unmounted"); // 非 reset：后者不清队列 → 信用还不回去
       writeFlowControlRef.current = null;
       trackedBufferTypeRef.current = "unknown";
       focusReportModeRef.current = false;
-      lastWheelDecisionRef.current = null;
 
       rendererToDispose?.dispose();
       if (fitToDispose) {
@@ -750,6 +819,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
     const bindSessionCallbacks = useCallback(async (sessionId: string) => {
       await bindTerminalSessionCallbacks(sessionId, {
         terminalInstanceRef,
+        serializeAddonRef,
         focusReportModeRef,
         hiddenWriteBufferRef,
         layoutSchedulerRef,
@@ -759,6 +829,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         isRenderVisible,
         keepCliOutputInNormalBuffer,
         renderTerminalData,
+        renderCheckpointData,
         writeTerminalData,
         syncTrackedBufferType,
         unbindSessionCallbacks,
@@ -775,6 +846,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       handleSessionExit,
       isRenderVisible,
       keepCliOutputInNormalBuffer,
+      renderCheckpointData,
       renderTerminalData,
       syncTrackedBufferType,
       unbindSessionCallbacks,
@@ -815,13 +887,18 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         });
       }
 
-      let isMounted = true;
+      let isMounted = true; const initGeometryEpoch = geometryEpochRef.current;
       isUnmountedRef.current = false;
       debugLog("mount", {
         restoring: props.restoring ?? false,
         savedSessionId: props.savedSessionId ?? null,
         instanceEpoch,
       });
+
+      // 创建槽位（docs/78 批4）声明在 effect 作用域：卸载清理必须够得着它。
+      // 放在 init 内部时，「createSession 永不落定就被卸载」会让槽位永久泄漏
+      // ——那一格此后再也建不出会话，且没有任何报错。
+      const slot = createTerminalSlotHolder();
 
       const init = async () => {
         // Read the Windows build number once so xterm can enable ConPTY tuning.
@@ -846,13 +923,19 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
 
         const termSettings = useSettingsStore.getState().settings?.terminal;
         const scrollback = normalizeTerminalScrollback(termSettings?.scrollback);
-        const fontSize = normalizeTerminalFontSize(termSettings?.fontSize);
+        const fontSize = terminalFontSizeRef.current;
         const fontFamily = normalizeTerminalFontFamily(termSettings?.fontFamily);
         const cursorStyle = normalizeTerminalCursorStyle(termSettings?.cursorStyle);
         const cursorBlink = termSettings?.cursorBlink ?? false;
         // Seed the appearance baseline so the first real font change (after this
         // async terminal is created) is detected and clears the WebGL atlas.
         lastAppearanceFontRef.current = `${fontSize}|${fontFamily}`;
+        const pathLinkIntegration = createTerminalPathLinkIntegration(
+          !isTauriRuntime() || !IS_WINDOWS,
+          () => currentSessionIdRef.current, () => isSshRef.current,
+          () => useSettingsStore.getState().settings?.terminal.pathLinksEnabled ?? true,
+          t,
+        );
         const term = new Terminal({
           allowProposedApi: true,
           // 无条件常量化：若随壁纸设置开关，切壁纸就得重建终端（渲染生命周期红线）。
@@ -862,6 +945,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
           cursorStyle,
           fastScrollSensitivity: 5,
           fontSize,
+          minimumContrastRatio: 4.5,
           rescaleOverlappingGlyphs: true,
           smoothScrollDuration: 0,
           scrollback,
@@ -872,17 +956,18 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
               buildNumber,
             },
           }),
-          theme: xtermTheme,
+          theme: xtermTheme, linkHandler: pathLinkIntegration.linkHandler,
         });
-
         const fit = new FitAddon();
         term.loadAddon(fit);
         // 休眠（Tier2）时把整个缓冲序列化成 VT 字符串（含全部 scrollback 与颜色）。
         const serialize = new SerializeAddon();
         term.loadAddon(serialize);
         serializeAddonRef.current = serialize;
-
         term.open(terminalRef.current);
+        // 给开了鼠标上报的全屏 TUI 补足滚轮距离（xterm 会抑制小像素增量）。
+        // 走官方钩子而不是自己挂监听——理由见 terminalTuiWheelMultiplier.ts。
+        attachTerminalTuiWheelMultiplier(term);
         applyTerminalElementTheme(term, xtermTheme);
         focusReportModeRef.current = false;
         writeFlowControlRef.current = createTerminalWriteFlowControl(term);
@@ -893,12 +978,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
           getFitAddon: () => fitAddonRef.current,
           getHost: () => terminalRef.current,
           getSessionId: () => currentSessionIdRef.current,
-          isActive: () => isActiveRef.current,
-          canResizeBackend: () => drivesBackendPty && !readOnlyRef.current,
+          isActive: () => isViewActive() || (!drivesBackendPty && isRenderVisible()), // Mirrors fit locally; backend writes stay gated below.
+          canResizeBackend: () => (drivesBackendPty && !readOnlyRef.current) || resizeBackendPtyRef.current,
           repaint: repaintTerminal,
           resizeBackend: (cols, rows) => {
             const sessionId = currentSessionIdRef.current;
-            if (!sessionId || readOnlyRef.current) return;
+            if (!sessionId || (readOnlyRef.current && !resizeBackendPtyRef.current)) return;
             // WebGL 诊断台录制：记下几何，回放才能几何对齐（否则 TUI 光标定位错位出假花）。
             noteTerminalGeometry(sessionId, cols, rows);
             void terminalService.resize({ sessionId, cols, rows }).catch((error) => {
@@ -952,8 +1037,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
               useSettingsStore.getState().settings?.terminal.themeMode,
             ),
             {
-              cliTool: effectiveCliToolRef.current,
-              wallpaperTransparencyRequired: wallpaperTransparencyRequiredRef.current,
+              preserveTransparentBackground: transparentCliSurfaceRef.current,
             },
           );
           debugLog("terminal.osc.query", {
@@ -1026,6 +1110,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
           term.parser.registerOscHandler(10, handleOscColorQuery(10)),
           term.parser.registerOscHandler(11, handleOscColorQuery(11)),
         ];
+        if (!isSshRef.current) parserDisposableRefs.current.push(pathLinkIntegration.register(term));
 
         // Use Unicode 11 widths so CJK and emoji render correctly.
         const unicode11 = new Unicode11Addon();
@@ -1096,24 +1181,26 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         // Track terminal focus so global shortcuts can defer to xterm.
         const textarea = term.textarea;
         const cleanupNativeMenuBlockers: Array<() => void> = [];
-        const isNativeMenuTrigger = (event: Event) => {
-          if (!IS_MAC) return false;
-          if (event.type === "contextmenu" || event.type === "auxclick") return true;
-          if ("button" in event && typeof event.button === "number") {
-            const ctrlKey = "ctrlKey" in event && event.ctrlKey === true;
-            return event.button === 2 || (IS_MAC && ctrlKey && event.button === 0);
-          }
-          return false;
-        };
         const blockNativeTerminalMenu = (event: Event) => {
-          if (!isNativeMenuTrigger(event)) return;
+          // 决策逻辑在 resolveNativeMenuBlock（terminalViewHelpers）里，带单测。
+          // 要点：contextmenu 只 preventDefault、**放行传播**，交给外层 TerminalContextMenu。
+          const { blocked, stopPropagation } = resolveNativeMenuBlock({
+            eventType: event.type,
+            button: "button" in event && typeof event.button === "number" ? event.button : undefined,
+            ctrlKey: "ctrlKey" in event && event.ctrlKey === true,
+            isMac: IS_MAC,
+          });
+          if (!blocked) return;
           event.preventDefault();
-          event.stopPropagation();
-          event.stopImmediatePropagation();
+          if (stopPropagation) {
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+          }
           term.focus();
           debugLog("native-menu.blocked", {
             eventType: event.type,
             target: event.target instanceof HTMLElement ? event.target.tagName : null,
+            propagated: !stopPropagation,
           });
         };
         const addNativeMenuBlocker = (target: EventTarget | null | undefined) => {
@@ -1277,7 +1364,14 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
 
         // Intercept paste so file clipboard data can be resolved through the Tauri backend.
         term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
+          // 先让平台特定的 guard 记录 Linux WebKit 的组合状态，再拦截后续处理。
           if (!imeGuardRef.current?.handleKeyEvent(e)) {
+            return false;
+          }
+
+          // Intel Mac 的旧版 WKWebView 仍会把组合期间的 keydown 传到 xterm，必须在
+          // 粘贴、复制和快捷键判断之前放行给隐藏 textarea，避免打断 IME。
+          if (e.isComposing || e.keyCode === 229) {
             return false;
           }
 
@@ -1384,6 +1478,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
             layoutSchedulerRef.current?.flush("resize-observer.drag.fit", {
               containerSize: { width, height },
               minContainerDelta: DRAG_CONTAINER_CHANGE,
+              // 隐藏也允许：容器尺寸真实变了就得跟，恢复可见时才不错位
               allowInactive: true,
             });
             return;
@@ -1393,43 +1488,11 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
             delayMs: 150,
             containerSize: { width, height },
             minContainerDelta: MIN_CONTAINER_CHANGE,
+            // 隐藏也允许：同上，容器实际尺寸变化不看焦点
             allowInactive: true,
           });
         });
         observer.observe(terminalRef.current);
-
-        // Convert wheel events into arrow keys for non-agent TUI apps while the
-        // alternate buffer is active. Agent CLIs keep output in the normal
-        // buffer so the wheel scrolls history instead of selecting old prompts.
-        const wheelHandler = (e: WheelEvent) => {
-          const bufferType = term.buffer.active.type;
-          const decision = keepCliOutputInNormalBuffer
-            ? "agent-normal-scroll"
-            : bufferType === "alternate"
-              ? "alternate-handle"
-              : "normal-bypass";
-          if (lastWheelDecisionRef.current !== decision) {
-            lastWheelDecisionRef.current = decision;
-            debugLog("wheel.mode", {
-              bufferType,
-              decision,
-              deltaMode: e.deltaMode,
-            });
-          }
-          if (keepCliOutputInNormalBuffer) return;
-          if (bufferType !== 'alternate') return;
-          e.preventDefault();
-          e.stopPropagation();
-          const lines = Math.max(1, Math.round(Math.abs(e.deltaY) / 40));
-          const arrow = e.deltaY < 0 ? '\x1b[A' : '\x1b[B';
-          if (currentSessionIdRef.current && !readOnlyRef.current) {
-            void terminalService
-              .write(currentSessionIdRef.current, arrow.repeat(lines), { source: "system" })
-              .catch((error) => console.warn("[TerminalView] wheel input failed:", error));
-          }
-        };
-        term.element?.addEventListener('wheel', wheelHandler, { passive: false });
-        wheelHandlerRef.current = wheelHandler;
 
         resizeObserverRef.current = observer;
         syncTrackedBufferType("xterm.initialized");
@@ -1460,31 +1523,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
             }
 
             // Replay persisted output before deciding whether to create a live PTY.
+            // (Restored tabs still start their live PTY on first app restore even when
+            // hidden, otherwise background tabs can remain stuck on the restore overlay.)
             if (props.restoring && props.savedSessionId && !liveSavedSessionId) {
-              try {
-                logRestoreEvent("init.output-replay.begin", {
-                  savedSessionId: props.savedSessionId,
-                });
-                const lines = await sessionRestoreService.loadOutput(props.savedSessionId);
-                logRestoreEvent("init.output-replay.end", { lineCount: lines?.length ?? 0 });
-                if (lines && lines.length > 0) {
-                  debugLog("session.restore.replay", {
-                    savedSessionId: props.savedSessionId,
-                    lineCount: lines.length,
-                  });
-                  term.writeln("\x1b[90m--- Session restored ---\x1b[0m");
-                  for (const line of lines) {
-                    term.writeln(line);
-                  }
-                  term.writeln("");
-                }
-              } catch (err) {
-                logRestoreEvent("init.output-replay.failed", { error: getErrorMessage(err) });
-                console.warn("[TerminalView] Failed to load restored output:", err);
-              }
-
-              // Restored tabs should start their live PTY on first app restore even when the
-              // tab is hidden, otherwise background tabs can remain stuck on the restore overlay.
+              await replayColdRestoreOutput(term, props.savedSessionId, logRestoreEvent, debugLog, renderCheckpointData);
             }
 
             let sessionId: string;
@@ -1510,8 +1552,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                   term,
                   sessionId,
                   wake,
-                  getReplaySnapshot: (id) => terminalService.getReplaySnapshot(id),
+                  getRecoverySnapshot: (id) => getRecoverySnapshot(id),
                   renderTerminalData,
+                  renderCheckpointData,
                   writeTerminalData,
                   syncTrackedBufferType,
                   showReconnectHint: Boolean(isSshRef.current && onReconnectRef.current),
@@ -1575,12 +1618,20 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 ) {
                   throw createRestoreLaunchCancelledError();
                 }
+                if (!slot.acquire(props.tabId, props.paneId)) {
+                  debugLog("session.create.cancelled-slot-in-flight", {});
+                  throw createRestoreLaunchCancelledError();
+                }
                 const originLayoutId = props.tabId
                   ? usePanesStore.getState().findTabAcrossLayouts(props.tabId)?.layoutId
                   : undefined;
                 createdLaunchId = resolveLaunchId({
                   launchId: props.launchId,
                   restoring: props.restoring,
+                  // restoring 标志与 savedSessionId 不总同步（快照落盘时 leaf 已
+                  // 退出的场景 restoring 为 falsy）；漏传会复用旧 launchId，
+                  // bind_pty_session 必然落空（docs/69）。
+                  savedSessionId: props.savedSessionId,
                   launchAttempt: props.launchAttempt,
                 });
                 if (props.tabId && props.paneId) {
@@ -1646,6 +1697,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 }
                 throw createRestoreLaunchCancelledError();
               }
+              slot.release();
               reportRestoreLaunchState("idle");
               if (props.restoring) {
                 logRestoreEvent("init.create.end", {
@@ -1657,22 +1709,16 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 createdSessionId: sessionId,
               });
               console.info(`[TerminalView] Session created: ${sessionId}`);
-              // 带 resumeId 恢复的会话同样要跑 backfill。这里使用本次创建 PTY 前刚落到
-              // leaf 的 one-shot launch id，绝不能退回 tab 级稳定字段或上一次 launch id。
-              // backfill 内部对「行已有 resume_session_id」会提前退出，不覆盖已绑定的值。
-              // cliTool === "none" 仍跳过：纯 shell 没有 resume 语义。
-              if (cliTool !== "none" && createdLaunchId) {
-                historyService.startLaunchHistoryBackfill(
-                  createdLaunchId,
-                  sessionId,
-                  cliTool,
-                  runtimeKind,
-                  props.wsl?.distro,
-                  props.wsl?.remotePath ?? props.projectPath,
-                  runtimeKind === "wsl" ? undefined : props.workspacePath,
-                  backfillStartTime,
-                ).catch(console.error);
-              }
+              startLaunchBackfillIfNeeded({
+                createdLaunchId,
+                sessionId,
+                cliTool,
+                runtimeKind,
+                projectPath: props.projectPath,
+                workspacePath: props.workspacePath,
+                wsl: props.wsl,
+                backfillStartTime,
+              });
             }
 
             if (!isMounted) {
@@ -1707,21 +1753,15 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 sessionRestoreService.clearOutput(props.savedSessionId).catch(console.error);
               }
             }
-
+            syncTerminalGeometry(sessionId, term, layoutSchedulerRef, drivesBackendPty || resizeBackendPtyRef.current, readOnlyRef.current && !resizeBackendPtyRef.current, attachSessionId ? "session.attach" : "session.create", () => geometryEpochRef.current === initGeometryEpoch);
             // Register output and exit handlers.
             await bindSessionCallbacks(sessionId);
             if (!isMounted) {
               unbindSessionCallbacks();
               return;
             }
-
-            // Keep PTY size aligned when attaching to an existing session.
-            if (attachSessionId && drivesBackendPty) {
-              void terminalService.resize({ sessionId, cols: term.cols, rows: term.rows }).catch(
-                (error) => console.warn("[TerminalView] Failed to resize attached terminal:", error),
-              );
-            }
           } catch (error) {
+            slot.release();
             if (!isMounted) return;
             if (isRestoreLaunchCancelled(error)) {
               deferredRestoreRef.current = true;
@@ -1733,6 +1773,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
             if (props.restoring) {
               reportRestoreLaunchState("failed");
               logRestoreEvent("init.failed", { error: getErrorMessage(error) });
+              clearColdReplayOutputOnFailure(
+                props.savedSessionId, logRestoreEvent, "init.output-cleared-on-failure",
+              );
             }
             const failedAttachSessionId = props.sessionId ?? (
               props.restoring ? props.savedSessionId : undefined
@@ -1747,32 +1790,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
               `[TerminalView] FAILED to init session: project=${props.projectPath}, launchClaude=${props.launchClaude ?? false}, error=`,
               error
             );
-            const errorMsg = getErrorMessage(error);
-            const formattedInitError = formatTerminalInitError(errorMsg);
-            if (formattedInitError) {
-              for (const line of formattedInitError) {
-                term.writeln(line);
-              }
-              return;
-            }
-            const cliNotFoundMatch = errorMsg.match(/(\w+) CLI not found/);
-            if (cliNotFoundMatch) {
-              const toolName = cliNotFoundMatch[1];
-              const installHint = getCliInstallHint(toolName);
-              console.error(`[TerminalView] ${toolName} CLI not found in PATH`);
-              term.writeln(
-                `\x1b[31m${toolName} CLI is not installed or not in PATH.\x1b[0m`
-              );
-              term.writeln(
-                `\x1b[33mPlease install the ${toolName} CLI and make sure it's available in your PATH.\x1b[0m`
-              );
-              if (installHint) {
-                term.writeln(`\x1b[33m${installHint}\x1b[0m`);
-              }
-            } else {
-              term.writeln(
-                `\x1b[31mFailed to initialize terminal session: ${errorMsg}\x1b[0m`
-              );
+            // 文案三级降级（结构化错误码 / CLI 未安装 / 通用）在 terminalInitError。
+            for (const line of describeTerminalInitError(getErrorMessage(error))) {
+              term.writeln(line);
             }
           }
         }
@@ -1783,6 +1803,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       return () => {
         isMounted = false;
         isUnmountedRef.current = true;
+        // 槽位不得比组件活得长：create 永不落定时 finally 不会执行，只有这里能收。
+        slot.release();
         cleanup();
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1800,9 +1822,6 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       cursorBlink: terminalCursorBlink,
       scrollback: terminalScrollback,
     });
-
-    useTerminalWheelZoom(terminalRef);
-
     // 启动期字体晚就绪兜底：waitForTerminalFont 有 1.5s 超时，超时后终端会用
     // fallback 字体度量 cell 并 fit；主字体随后加载完成时没有任何触发点，
     // cols/rows 误差会被放大成好几列空白。首次 loadingdone 时清图集并强制重排。
@@ -1825,24 +1844,24 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       if (!IS_WINDOWS) return;
 
       lastWebglHeartbeatAtRef.current = Date.now();
-      // 普通 resize/focus/visible **不再 clearTextureAtlas**：atlas 是跨同配置终端共享的，
-      // 清一次会让其它共享 pane 残留错位（大片黑 + 碎片）。这些事件只做本 pane 的 fit/repaint；
-      // 真正需要重建 atlas 的只有 DPR 变化（字形按新 DPR 重光栅）和休眠恢复（heartbeat resume-gap）。
+      // 普通 resize/focus/visible 不清共享 atlas；只有 DPR 变化和休眠恢复才重建。
       // atlas 结构变化时的跨 pane 同步已由 controller 的 notifyAtlasStructureChanged 负责。
+      const repaintIfVisible = (reason: string) => repaintTerminalWhenVisible(isRenderVisible,
+        (visibleReason) => rendererControllerRef.current?.repaint(visibleReason), reason);
       const handleWindowResize = () => {
         layoutSchedulerRef.current?.schedule("window.resize");
-        rendererControllerRef.current?.repaint("window.resize");
+        repaintIfVisible("window.resize");
       };
       const handleWindowFocus = () => {
         if (window.devicePixelRatio !== lastDevicePixelRatioRef.current) {
           scheduleWebglRecovery("window.focus.dpr-change");
           return;
         }
-        rendererControllerRef.current?.repaint("window.focus");
+        repaintIfVisible("window.focus");
       };
       const handleVisibilityChange = () => {
         if (document.visibilityState === "visible") {
-          rendererControllerRef.current?.repaint("document.visible");
+          repaintIfVisible("document.visible");
         }
       };
 
@@ -1872,7 +1891,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
           webglHeartbeatTimerRef.current = null;
         }
       };
-    }, [scheduleWebglRecovery, shouldRunWebglRecovery]);
+    }, [isRenderVisible, scheduleWebglRecovery, shouldRunWebglRecovery]);
 
     // Refit on activation and create deferred PTYs for restored tabs.
     useEffect(() => {
@@ -1881,10 +1900,13 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         trackedBuffer: trackedBufferTypeRef.current,
       });
 
+      const explicitLayoutFit = props.layoutFitKey !== undefined && props.layoutActive !== false;
       const scheduleRefit = () => {
         layoutSchedulerRef.current?.schedule("active.refit", {
-          focusIfSafe: props.isActive,
-          allowInactive: Boolean(props.isVisible && (props.layoutActive ?? true)),
+          // 焦点抢占：tab 级 active 还要按 leaf 分焦点，避免分屏多 leaf 同帧互抢。
+          focusIfSafe: !explicitLayoutFit && isViewActive() && (props.leafFocused ?? true),
+          // 可见非焦点允许：分屏另一格可见时 refit，隐藏格子不放行。
+          allowInactive: explicitLayoutFit || isRenderVisible(), force: explicitLayoutFit,
         });
       };
 
@@ -1912,6 +1934,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
 
         // Session recovery cannot depend on fit succeeding. Hidden tabs use
         // display:none, so layout scheduling may legitimately skip them.
+        // 同 init 路径的创建槽位（docs/78 批4）；两条路径共用同一把 (tabId, paneId) 锁。
+        const slot = createTerminalSlotHolder(); const initGeometryEpoch = geometryEpochRef.current;
         void (async () => {
             try {
               await ensureListeners();
@@ -1933,11 +1957,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 await replayAttachedSession({
                   term,
                   sessionId: liveSavedSessionId,
-                  getReplaySnapshot: (attachSessionId) => terminalService.getReplaySnapshot(attachSessionId),
+                  getRecoverySnapshot: (attachSessionId) => getRecoverySnapshot(attachSessionId),
                   writeData: (data) => {
                     const renderedData = renderTerminalData(data);
                     return renderedData ? writeTerminalData(renderedData) : Promise.resolve();
                   },
+                  writeCheckpointData: (data) => writeTerminalData(renderCheckpointData(data)),
                   syncTrackedBufferType,
                   debugLog,
                 });
@@ -1945,9 +1970,11 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                   usePanesStore.getState().clearRestoring(props.paneId ?? "", props.tabId, props.paneId);
                   sessionRestoreService.clearOutput(liveSavedSessionId).catch(console.error);
                 }
+                syncTerminalGeometry(liveSavedSessionId, term, layoutSchedulerRef, drivesBackendPty || resizeBackendPtyRef.current, readOnlyRef.current && !resizeBackendPtyRef.current, "session.deferred-restore.attach", () => geometryEpochRef.current === initGeometryEpoch);
                 await bindSessionCallbacks(liveSavedSessionId);
                 if (isUnmountedRef.current) {
                   unbindSessionCallbacks();
+                  return;
                 }
                 return;
               }
@@ -1972,6 +1999,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                     props.savedSessionId,
                   )
                 ) {
+                  throw createRestoreLaunchCancelledError();
+                }
+                if (!slot.acquire(props.tabId, props.paneId)) {
+                  debugLog("session.deferred-restore.cancelled-slot-in-flight", {});
                   throw createRestoreLaunchCancelledError();
                 }
                 const originLayoutId = props.tabId
@@ -2036,6 +2067,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                 }
                 throw createRestoreLaunchCancelledError();
               }
+              slot.release();
               reportRestoreLaunchState("idle");
 
               if (isUnmountedRef.current) {
@@ -2051,22 +2083,16 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
               });
               logRestoreEvent("activation.create.end", { createdSessionId: sessionId });
               onSessionCreatedRef.current(sessionId);
-              // 带 resumeId 恢复的会话同样要跑 backfill；必须绑定到这次新建 PTY 的
-              // one-shot launch id，不能复用恢复快照里的旧值。
-              // backfill 内部对「行已有 resume_session_id」会提前退出，不覆盖已绑定的值。
-              // cliTool === "none" 仍跳过：纯 shell 没有 resume 语义。
-              if (cliTool !== "none" && createdLaunchId) {
-                historyService.startLaunchHistoryBackfill(
-                  createdLaunchId,
-                  sessionId,
-                  cliTool,
-                  runtimeKind,
-                  props.wsl?.distro,
-                  props.wsl?.remotePath ?? props.projectPath,
-                  runtimeKind === "wsl" ? undefined : props.workspacePath,
-                  backfillStartTime,
-                ).catch(console.error);
-              }
+              startLaunchBackfillIfNeeded({
+                createdLaunchId,
+                sessionId,
+                cliTool,
+                runtimeKind,
+                projectPath: props.projectPath,
+                workspacePath: props.workspacePath,
+                wsl: props.wsl,
+                backfillStartTime,
+              });
 
               // Clear restoring state once the deferred session is live.
               if (props.paneId && props.tabId) {
@@ -2075,11 +2101,14 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
                   sessionRestoreService.clearOutput(props.savedSessionId).catch(console.error);
                 }
               }
+              syncTerminalGeometry(sessionId, term, layoutSchedulerRef, drivesBackendPty || resizeBackendPtyRef.current, readOnlyRef.current && !resizeBackendPtyRef.current, "session.deferred-restore.create", () => geometryEpochRef.current === initGeometryEpoch);
               await bindSessionCallbacks(sessionId);
               if (isUnmountedRef.current) {
                 unbindSessionCallbacks();
+                return;
               }
             } catch (err) {
+              slot.release();
               if (isUnmountedRef.current) return;
               if (isRestoreLaunchCancelled(err)) {
                 deferredRestoreRef.current = true;
@@ -2090,22 +2119,34 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
               }
               restoreLaunchStartedRef.current = false;
               reportRestoreLaunchState("failed");
+              clearColdReplayOutputOnFailure(
+                props.savedSessionId, logRestoreEvent, "activation.output-cleared-on-failure",
+              );
               onLaunchErrorRef.current?.(toTerminalLaunchError(err));
               logRestoreEvent("activation.create.failed", { error: getErrorMessage(err) });
               console.error("[TerminalView] Deferred restore failed:", err);
               term.writeln(`\x1b[31m--- Failed to restore session: ${getErrorMessage(err)} ---\x1b[0m`);
+            } finally {
+              // 同 init 路径：提前 return 也必须释放（见那边的注释）。
+              slot.release();
             }
         })();
 
-        return () => layoutSchedulerRef.current?.cancel();
+        return () => {
+          // 同 init 路径：create 永不落定时 finally 不执行，槽位只能在这里收。
+          slot.release();
+          layoutSchedulerRef.current?.cancel();
+        };
       }
 
-      if (props.isVisible && (props.layoutActive ?? true) && fitAddonRef.current) {
+      if ((isRenderVisible() || explicitLayoutFit) && fitAddonRef.current) {
         scheduleRefit();
         return () => layoutSchedulerRef.current?.cancel();
       }
+      // 依赖是「本 tab 的 props 侧信号」；store 侧的可见性翻转由单视图边沿
+      // 订阅补 refit，不需要（也无法）进依赖数组。
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [props.isActive, props.isVisible, props.layoutActive, terminalReady]);
+    }, [props.layoutActive, props.layoutFitKey, props.leafFocused, terminalReady]);
 
     const {
       getTerminalSelection,
@@ -2116,6 +2157,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       handleMenuFitTerminal,
       handleMenuFitAllTerminals,
       handleMenuRefreshTerminal,
+      handleMenuResetBuffer,
       handleMenuCopySessionId,
       handleMenuClearBuffer,
       handleMenuCopyBuffer,
@@ -2131,12 +2173,13 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
       debugLog,
       refitAndRepaintTerminal,
       repaintTerminal,
-      canResizeBackend: () => drivesBackendPty && !readOnlyRef.current,
+      canResizeBackend: () => (drivesBackendPty && !readOnlyRef.current) || resizeBackendPtyRef.current,
+      onExplicitGeometryChange: markExplicitGeometryChange,
     });
 
     return (
       <div
-        className="h-full w-full overflow-hidden flex flex-col"
+        className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden"
         style={{
           "--cc-terminal-bg": terminalTheme.background,
           "--cc-terminal-fg": terminalTheme.foreground,
@@ -2146,7 +2189,6 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
         } as CSSProperties}
       >
         <TerminalContextMenu
-          enabled={!IS_MAC}
           getSelection={getTerminalSelection}
           getSessionId={getMenuSessionId}
           onCopySelection={handleMenuCopySelection}
@@ -2155,22 +2197,23 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(
           onFitTerminal={handleMenuFitTerminal}
           onFitAllTerminals={handleMenuFitAllTerminals}
           onRefreshTerminal={handleMenuRefreshTerminal}
+          onResetBuffer={
+            // 只在本视图有权驱动 PTY 时提供：镜像/只读视图 reset 后无法触发 CLI 重绘，只会空屏。
+            drivesBackendPty && !readOnlyRef.current ? handleMenuResetBuffer : undefined
+          }
           onCopySessionId={handleMenuCopySessionId}
           onClearBuffer={handleMenuClearBuffer}
           onCopyBuffer={handleMenuCopyBuffer}
           onExportBuffer={handleMenuExportBuffer}
           onOpenProjectDir={props.projectPath ? handleMenuOpenProjectDir : undefined}
         >
-          <div className="relative flex-1 overflow-hidden">
+          <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+            {/* 这里不要再挂 onContextMenu：原生菜单已由 blockNativeTerminalMenu 在捕获阶段
+                preventDefault 压制，而冒泡阶段 stopPropagation 会挡住外层 TerminalContextMenu
+                （Radix 靠冒泡的 onContextMenu 打开）。 */}
             <div
               ref={terminalRef}
               className="cc-terminal-host h-full w-full overflow-hidden [&_.xterm]:h-full"
-              onContextMenu={(event) => {
-                if (!IS_MAC) return;
-                event.preventDefault();
-                event.stopPropagation();
-                terminalInstanceRef.current?.focus();
-              }}
             />
             <TerminalZoomHud fontSize={terminalFontSize} />
           </div>

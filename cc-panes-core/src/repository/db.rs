@@ -703,6 +703,355 @@ const MIGRATIONS: &[Migration] = &[
                 ON launch_history(project_id);
         ",
     },
+    Migration {
+        version: 30,
+        description: "launch_history: add model_id",
+        up_sql: "
+            ALTER TABLE launch_history ADD COLUMN model_id TEXT;
+        ",
+    },
+    Migration {
+        version: 31,
+        description: "todos: add activity timeline",
+        up_sql: "
+            CREATE TABLE IF NOT EXISTS todo_activities (
+                id TEXT PRIMARY KEY,
+                todo_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_todo_activities_todo_created
+                ON todo_activities(todo_id, created_at DESC);
+        ",
+    },
+    Migration {
+        version: 32,
+        description: "task_bindings: add worker_kind",
+        up_sql: "
+            ALTER TABLE task_bindings ADD COLUMN worker_kind TEXT;
+        ",
+    },
+    Migration {
+        version: 33,
+        description: "mcp_tool_call_stats: per-tool call counters (docs/89 §5, 只计数不记内容)",
+        up_sql: "
+            CREATE TABLE IF NOT EXISTS mcp_tool_call_stats (
+                tool_name TEXT PRIMARY KEY,
+                call_count INTEGER NOT NULL,
+                last_called_at TEXT NOT NULL
+            );
+        ",
+    },
+    Migration {
+        version: 34,
+        description: "persistent terminal task queues and dispatch claims",
+        up_sql: "
+            CREATE TABLE IF NOT EXISTS task_queue_runtime (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                dispatch_generation INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_generation >= 0),
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS terminal_task_queues (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+                unattended INTEGER NOT NULL DEFAULT 0 CHECK (unattended IN (0, 1)),
+                runtime_state TEXT NOT NULL DEFAULT 'running'
+                    CHECK (runtime_state IN ('running', 'confirming_idle', 'dispatching', 'action_required', 'send_failed', 'session_ended')),
+                reason TEXT,
+                revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+                active_dispatch_token TEXT,
+                dispatch_started_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                CHECK (
+                    (active_dispatch_token IS NULL AND dispatch_started_at IS NULL)
+                    OR (active_dispatch_token IS NOT NULL AND dispatch_started_at IS NOT NULL)
+                )
+            );
+
+            CREATE TABLE IF NOT EXISTS terminal_task_queue_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                text TEXT NOT NULL,
+                image_refs_json TEXT NOT NULL DEFAULT '[]',
+                state TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (state IN ('queued', 'dispatching', 'failed', 'delivery_unknown')),
+                dispatch_token TEXT,
+                last_error_code TEXT,
+                last_error_message TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES terminal_task_queues(session_id) ON DELETE CASCADE,
+                UNIQUE (session_id, position),
+                UNIQUE (session_id, dispatch_token),
+                CHECK (
+                    (state = 'dispatching' AND dispatch_token IS NOT NULL)
+                    OR (state != 'dispatching' AND dispatch_token IS NULL)
+                )
+            );
+
+            CREATE TABLE IF NOT EXISTS terminal_task_queue_permission_decisions (
+                session_id TEXT NOT NULL,
+                tool_use_id TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK (decision IN ('allow')),
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, tool_use_id),
+                FOREIGN KEY (session_id) REFERENCES terminal_task_queues(session_id) ON DELETE CASCADE
+            );
+
+            INSERT OR IGNORE INTO task_queue_runtime(id, enabled, dispatch_generation, updated_at)
+            VALUES (1, 1, 0, CAST(strftime('%s','now') AS INTEGER) * 1000);
+
+            CREATE INDEX IF NOT EXISTS idx_terminal_task_queue_items_session_state_position
+                ON terminal_task_queue_items(session_id, state, position);
+        ",
+    },
+    Migration {
+        version: 35,
+        description: "backfill birth anchors on provenance rows written without them",
+        // 修复被 bug 写坏的数据，不是新功能。
+        //
+        // orchestrator 的几条创建路径过去硬写 `origin_*: None`——PTY 建在前端决定
+        // 落点之前，当时确实拿不到锚点。后果是这些会话（清一色是 MCP 派发的 worker）
+        // 在恢复期被身份核对拦下，且**永远补不回来**：`save_provenance` 是
+        // ON CONFLICT DO NOTHING，而 backfill 只找整行缺失的，NULL 锚点行不算「缺失」。
+        //
+        // 新版本已在创建时预分配锚点（daemon 侧还有一层兜底），这里把存量补上。
+        // 只在观测行确实存在时回填，绝不凭空造值；`WHERE ... IS NULL` 自限，幂等。
+        //
+        // 前置 DDL 不是新功能，是**补齐**：残缺库（schema_migrations 记到某个版本、
+        // DDL 却没真跑，v28 正是为治这个而加）里这两张表可能根本不存在，而迁移器只对
+        // "duplicate column name" 容错，缺表会直接中断整个应用启动。
+        //
+        // 必须把 v7 之后加过的列与索引**全部**声明一遍，不能只补本迁移自己要读的那
+        // 一列：缺表时建出个残缺表，而 v26/v28 已被标记跑过、不会再补，等于把「迁移
+        // 中断」换成后续读写时的 "no such column"，更难诊断。语句全部幂等，schema
+        // 完好的库上是无害空转——与 v28/v29 同一套路。
+        up_sql: "
+            CREATE TABLE IF NOT EXISTS terminal_sessions (
+                session_id TEXT PRIMARY KEY,
+                tab_id TEXT NOT NULL,
+                pane_id TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                workspace_name TEXT,
+                workspace_path TEXT,
+                provider_id TEXT,
+                cli_tool TEXT NOT NULL DEFAULT 'none',
+                resume_id TEXT,
+                claude_session_id TEXT,
+                ssh_config TEXT,
+                custom_title TEXT,
+                created_at TEXT NOT NULL,
+                saved_at TEXT NOT NULL
+            );
+
+            ALTER TABLE terminal_sessions ADD COLUMN runtime_kind TEXT NOT NULL DEFAULT 'local';
+            ALTER TABLE terminal_sessions ADD COLUMN workspace_session_id TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN workspace_snapshot_id TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN launch_profile_id TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN provider_selection TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN terminal_pane_id TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN layout_id TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN wsl_config TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN machine_name TEXT;
+            ALTER TABLE terminal_sessions ADD COLUMN observer_instance_id TEXT;
+
+            CREATE INDEX IF NOT EXISTS idx_terminal_sessions_workspace_session
+                ON terminal_sessions(workspace_session_id);
+            CREATE INDEX IF NOT EXISTS idx_terminal_sessions_workspace_snapshot
+                ON terminal_sessions(workspace_snapshot_id);
+            CREATE INDEX IF NOT EXISTS idx_terminal_sessions_launch_profile
+                ON terminal_sessions(launch_profile_id);
+            CREATE INDEX IF NOT EXISTS idx_terminal_sessions_anchor
+                ON terminal_sessions(layout_id, tab_id, terminal_pane_id);
+
+            CREATE TABLE IF NOT EXISTS terminal_session_provenance (
+                session_id TEXT PRIMARY KEY,
+                daemon_generation INTEGER NOT NULL,
+                birth_nonce TEXT NOT NULL,
+                origin_instance_id TEXT,
+                origin_layout_id TEXT,
+                origin_tab_id TEXT,
+                origin_terminal_pane_id TEXT,
+                project_path TEXT NOT NULL,
+                runtime_kind TEXT NOT NULL,
+                cli_tool TEXT NOT NULL,
+                resume_id TEXT,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_terminal_session_provenance_generation
+                ON terminal_session_provenance(daemon_generation, created_at_ms);
+
+            UPDATE terminal_session_provenance AS p
+               SET origin_tab_id = COALESCE(
+                     p.origin_tab_id,
+                     (SELECT ts.tab_id FROM terminal_sessions ts
+                       WHERE ts.session_id = p.session_id)),
+                   origin_terminal_pane_id = COALESCE(
+                     p.origin_terminal_pane_id,
+                     (SELECT ts.terminal_pane_id FROM terminal_sessions ts
+                       WHERE ts.session_id = p.session_id))
+             WHERE (p.origin_tab_id IS NULL OR p.origin_terminal_pane_id IS NULL)
+               AND EXISTS (
+                     SELECT 1 FROM terminal_sessions ts
+                      WHERE ts.session_id = p.session_id
+                        AND ts.tab_id IS NOT NULL
+                        AND ts.terminal_pane_id IS NOT NULL);
+        ",
+    },
+    Migration {
+        version: 36,
+        description: "media canvas nodes, runs, assets and data edges",
+        up_sql: "
+            CREATE TABLE IF NOT EXISTS media_nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                workspace_id TEXT NOT NULL,
+                layout_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('image', 'video')),
+                title TEXT NOT NULL,
+                default_operation TEXT NOT NULL,
+                provider_id TEXT,
+                model_id TEXT,
+                parameters_json TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_nodes_workspace_layout
+                ON media_nodes(workspace_id, layout_id, deleted_at, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS media_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                node_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'submitting', 'processing', 'downloading', 'canceling', 'succeeded', 'failed', 'canceled')),
+                attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt > 0),
+                client_request_id TEXT,
+                provider_id TEXT,
+                model_id TEXT,
+                request_json TEXT NOT NULL DEFAULT '{}',
+                remote_job_id TEXT,
+                progress INTEGER CHECK (progress IS NULL OR (progress >= 0 AND progress <= 100)),
+                error_code TEXT,
+                error_message TEXT,
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (node_id) REFERENCES media_nodes(id) ON DELETE CASCADE,
+                UNIQUE (node_id, client_request_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_runs_node_created
+                ON media_runs(node_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_runs_status_updated
+                ON media_runs(status, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_media_runs_provider_remote
+                ON media_runs(provider_id, remote_job_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_media_runs_client_request_id
+                ON media_runs(client_request_id)
+                WHERE client_request_id IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS media_assets (
+                id TEXT PRIMARY KEY NOT NULL,
+                workspace_id TEXT NOT NULL,
+                run_id TEXT,
+                relative_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                sha256 TEXT,
+                width INTEGER CHECK (width IS NULL OR width >= 0),
+                height INTEGER CHECK (height IS NULL OR height >= 0),
+                duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES media_runs(id) ON DELETE SET NULL,
+                UNIQUE (workspace_id, relative_path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_assets_workspace_created
+                ON media_assets(workspace_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_assets_run
+                ON media_assets(run_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS media_run_assets (
+                run_id TEXT NOT NULL,
+                asset_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('input', 'output')),
+                ordinal INTEGER NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+                PRIMARY KEY (run_id, asset_id, role),
+                FOREIGN KEY (run_id) REFERENCES media_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_run_assets_lookup
+                ON media_run_assets(run_id, role, ordinal);
+
+            CREATE TABLE IF NOT EXISTS media_edges (
+                id TEXT PRIMARY KEY NOT NULL,
+                workspace_id TEXT NOT NULL,
+                layout_id TEXT NOT NULL,
+                source_node_id TEXT NOT NULL,
+                source_port TEXT NOT NULL,
+                target_node_id TEXT NOT NULL,
+                target_port TEXT NOT NULL,
+                selector TEXT NOT NULL DEFAULT 'latest_succeeded'
+                    CHECK (selector IN ('latest_succeeded', 'specific_asset')),
+                asset_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (source_node_id) REFERENCES media_nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY (target_node_id) REFERENCES media_nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE SET NULL,
+                UNIQUE (source_node_id, source_port, target_node_id, target_port)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_edges_workspace_layout
+                ON media_edges(workspace_id, layout_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_media_edges_target
+                ON media_edges(target_node_id, target_port);
+        ",
+    },
+    Migration {
+        version: 37,
+        description: "media execution fingerprints, cache index and queue priority",
+        up_sql: "
+            ALTER TABLE media_runs ADD COLUMN execution_fingerprint TEXT;
+            ALTER TABLE media_runs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE media_runs ADD COLUMN cache_hit INTEGER NOT NULL DEFAULT 0
+                CHECK (cache_hit IN (0, 1));
+            ALTER TABLE media_runs ADD COLUMN cache_policy TEXT NOT NULL DEFAULT 'read_write'
+                CHECK (cache_policy IN ('read_write', 'bypass', 'refresh'));
+
+            CREATE INDEX IF NOT EXISTS idx_media_runs_queue_priority
+                ON media_runs(status, priority DESC, created_at ASC, id ASC);
+            CREATE INDEX IF NOT EXISTS idx_media_runs_execution_fingerprint
+                ON media_runs(execution_fingerprint, status, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS media_cache_entries (
+                workspace_id TEXT NOT NULL,
+                execution_fingerprint TEXT NOT NULL,
+                source_run_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_hit_at TEXT,
+                hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+                PRIMARY KEY (workspace_id, execution_fingerprint),
+                FOREIGN KEY (source_run_id) REFERENCES media_runs(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_cache_source_run
+                ON media_cache_entries(source_run_id);
+        ",
+    },
 ];
 
 /// 数据库连接管理
@@ -745,6 +1094,8 @@ impl Database {
                 error!(err = %e, "Failed to set busy timeout");
                 AppError::from(format!("Failed to set busy timeout: {}", e))
             })?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| AppError::from(format!("Failed to enable foreign keys: {e}")))?;
 
         Self::run_migrations(&conn)?;
 
@@ -762,6 +1113,8 @@ impl Database {
                 e
             ))
         })?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| AppError::from(format!("Failed to enable foreign keys: {e}")))?;
         Self::run_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1060,6 +1413,8 @@ mod tests {
                 applied_at TEXT NOT NULL DEFAULT (datetime('now'))
              );
              CREATE TABLE terminal_sessions (session_id TEXT PRIMARY KEY, tab_id TEXT);
+             -- v32 的 ALTER 需要 task_bindings 存在（真实库由更早迁移建出，fixture 补最小形态）
+             CREATE TABLE task_bindings (id TEXT PRIMARY KEY);
              CREATE TABLE terminal_session_provenance (
                 session_id TEXT PRIMARY KEY,
                 daemon_generation INTEGER NOT NULL,
@@ -1106,6 +1461,148 @@ mod tests {
         Database::run_migrations(&conn).expect("second migration run should succeed");
     }
 
+    /// 整库 schema 快照：表/列/索引全量，用于比对两遍迁移的结果是否逐字节一致。
+    fn schema_snapshot(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, COALESCE(sql, '') FROM sqlite_master
+                  WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            )
+            .expect("prepare schema query");
+        let mut rows: Vec<String> = stmt
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}|{}|{}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?
+                ))
+            })
+            .expect("query schema")
+            .map(|row| row.expect("schema row"))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// 幂等加强：跑两遍后 schema 必须逐条相同，且第二遍走 up-to-date 短路
+    /// （版本数不增、不重复记录）。原用例只断言「第二遍不报错」——一条把
+    /// 所有表重建成空表的迁移也能满足它。
+    #[test]
+    fn migrations_run_twice_produce_an_identical_schema_and_take_the_up_to_date_path() {
+        let db = Database::new_in_memory().expect("first init");
+        let conn = db.connection().expect("connection");
+
+        let first = schema_snapshot(&conn);
+        let version_after_first = Database::get_current_version(&conn).expect("version");
+        let recorded_after_first: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+
+        Database::run_migrations(&conn).expect("second run");
+
+        assert_eq!(schema_snapshot(&conn), first, "第二遍迁移改动了 schema");
+        assert_eq!(
+            Database::get_current_version(&conn).expect("version"),
+            version_after_first
+        );
+        let recorded_after_second: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(
+            recorded_after_second, recorded_after_first,
+            "up-to-date 分支不该再写 schema_migrations"
+        );
+        assert_eq!(recorded_after_second, MIGRATIONS.len() as i64);
+    }
+
+    /// 半途失败必须整条回滚：已执行的语句不留痕、版本号不记、重跑仍 pending。
+    ///
+    /// 反面是最坏的一种库损坏——「版本号记了、DDL 只跑了一半」，迁移从此
+    /// 永久跳过，库静默缺表缺列（v26/v27 就是这么坏的，见 v28 修复迁移）。
+    /// 这里复刻 `run_migrations` 的单条迁移事务体，注入一条中途必失败的迁移。
+    #[test]
+    fn failed_migration_rolls_back_and_stays_pending() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )
+        .expect("seed schema_migrations");
+
+        // 第 1 条成功建表，第 2 条引用不存在的表必然失败。
+        let failing_sql = "
+            CREATE TABLE half_applied (id INTEGER PRIMARY KEY);
+            ALTER TABLE table_that_does_not_exist ADD COLUMN x TEXT;
+        ";
+        let version = 9_999_i64;
+
+        let apply = |conn: &Connection| -> Result<(), AppError> {
+            let tx = conn.unchecked_transaction().expect("begin tx");
+            for statement in split_sql_statements(failing_sql) {
+                if let Err(e) = tx.execute_batch(&statement) {
+                    if e.to_string().contains("duplicate column name") {
+                        continue;
+                    }
+                    return Err(AppError::from(format!(
+                        "Migration v{version} failed on statement `{}`: {e}",
+                        statement_head(&statement)
+                    )));
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, description) VALUES (?1, ?2)",
+                rusqlite::params![version, "injected failure"],
+            )
+            .expect("record version");
+            tx.commit().expect("commit");
+            Ok(())
+        };
+
+        let error = apply(&conn).expect_err("injected migration must fail");
+        assert!(error.to_string().contains("table_that_does_not_exist"));
+
+        // ① 版本号没记
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+                rusqlite::params![version],
+                |row| row.get(0),
+            )
+            .expect("count version");
+        assert_eq!(recorded, 0, "失败的迁移不得写进 schema_migrations");
+        assert_eq!(
+            Database::get_current_version(&conn).expect("version"),
+            0,
+            "失败迁移不得推高当前版本"
+        );
+
+        // ② 已执行的语句被回滚
+        let created: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='half_applied'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count table");
+        assert_eq!(
+            created, 0,
+            "失败前建的表必须随事务回滚，否则库停在半应用形态"
+        );
+
+        // ③ 重跑仍是 pending（同样失败，且现场依旧干净）——不会被当成「已应用」跳过
+        let again = apply(&conn).expect_err("still pending, so it fails again");
+        assert!(again.to_string().contains("table_that_does_not_exist"));
+        assert_eq!(Database::get_current_version(&conn).expect("version"), 0);
+    }
+
     #[test]
     fn migration_29_deduplicates_launch_ids_before_enforcing_uniqueness() {
         let conn = Connection::open_in_memory().expect("in-memory db");
@@ -1120,6 +1617,7 @@ mod tests {
                 project_id TEXT NOT NULL,
                 launched_at TEXT NOT NULL
              );
+             CREATE TABLE task_bindings (id TEXT PRIMARY KEY);
              INSERT INTO launch_history (project_id, launched_at) VALUES
                 ('duplicate', '2026-01-01T00:00:00Z'),
                 ('duplicate', '2026-01-02T00:00:00Z'),
@@ -1158,6 +1656,105 @@ mod tests {
     }
 
     #[test]
+    fn migration_30_preserves_v29_rows_with_a_null_model_id() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             INSERT INTO schema_migrations (version, description) VALUES (29, 'seeded v29');
+             CREATE TABLE launch_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                launched_at TEXT NOT NULL,
+                provider_id TEXT
+             );
+             CREATE TABLE task_bindings (id TEXT PRIMARY KEY);
+             INSERT INTO launch_history (
+                project_id, project_name, project_path, launched_at, provider_id
+             ) VALUES ('legacy-launch', 'Legacy', '/legacy', '2026-01-01', 'provider-a');",
+        )
+        .expect("seed v29 database");
+
+        Database::run_migrations(&conn).expect("v30 migration");
+
+        let (project_id, model_id): (String, Option<String>) = conn
+            .query_row(
+                "SELECT project_id, model_id FROM launch_history WHERE project_id = 'legacy-launch'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read migrated row");
+        assert_eq!(project_id, "legacy-launch");
+        assert_eq!(model_id, None);
+        Database::run_migrations(&conn).expect("v30 migration remains idempotent");
+    }
+
+    /// v35 治存量：orchestrator 过去硬写 `origin_*: None`，那些会话被身份核对拦下且
+    /// 永远补不回来（凭证 ON CONFLICT DO NOTHING，backfill 只找整行缺失）。
+    #[test]
+    fn migration_35_backfills_birth_anchors_from_the_observation_row() {
+        let db = Database::new_in_memory().expect("in-memory db");
+        let conn = db.connection().expect("connection");
+        conn.execute_batch(
+            "INSERT INTO terminal_sessions (
+                session_id, tab_id, pane_id, project_path, cli_tool,
+                created_at, saved_at, terminal_pane_id, layout_id
+             ) VALUES
+                ('dispatched', 'tab-1', 'pane-1', '/repo', 'claude', '', '', 'leaf-1', 'layout-1'),
+                ('observed-elsewhere', 'tab-2', 'pane-2', '/repo', 'claude', '', '', NULL, NULL);
+
+             INSERT INTO terminal_session_provenance (
+                session_id, daemon_generation, birth_nonce, project_path,
+                runtime_kind, cli_tool, created_at_ms
+             ) VALUES
+                ('dispatched', 1, 'nonce-1', '/repo', 'local', 'claude', 1),
+                ('observed-elsewhere', 1, 'nonce-2', '/repo', 'local', 'claude', 1),
+                ('no-observation', 1, 'nonce-3', '/repo', 'local', 'claude', 1);",
+        )
+        .expect("seed rows written before the fix");
+        // new_in_memory 已跑到最新版；把版本退回去让 v35 重跑这批种子数据。
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 35", [])
+            .expect("rewind to pre-v35");
+
+        Database::run_migrations(&conn).expect("v35 migration");
+
+        let anchors = |session_id: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT origin_tab_id, origin_terminal_pane_id
+                   FROM terminal_session_provenance WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read provenance")
+        };
+
+        assert_eq!(
+            anchors("dispatched"),
+            (Some("tab-1".to_string()), Some("leaf-1".to_string())),
+            "观测行锚点齐全时应回填"
+        );
+        // 只在观测行确实带锚点时回填，绝不凭空造值——造出来的假锚点会让身份核对
+        // 形同虚设，比继续拦着更糟。
+        assert_eq!(
+            anchors("observed-elsewhere"),
+            (None, None),
+            "观测行没有 terminal_pane_id 时不得回填"
+        );
+        assert_eq!(
+            anchors("no-observation"),
+            (None, None),
+            "没有观测行时不得回填"
+        );
+
+        Database::run_migrations(&conn).expect("v35 remains idempotent");
+    }
+
+    #[test]
     fn test_schema_migrations_table_records_all_versions() {
         let db = Database::new_in_memory().expect("should create db");
         let conn = db.connection().expect("should get connection");
@@ -1179,6 +1776,7 @@ mod tests {
             "launch_history",
             "todos",
             "todo_subtasks",
+            "todo_activities",
             "specs",
             "terminal_sessions",
             "task_bindings",
@@ -1191,6 +1789,15 @@ mod tests {
             "layout_snapshots",
             "session_index",
             "session_scan_state",
+            "task_queue_runtime",
+            "terminal_task_queues",
+            "terminal_task_queue_items",
+            "terminal_task_queue_permission_decisions",
+            "media_nodes",
+            "media_runs",
+            "media_assets",
+            "media_run_assets",
+            "media_edges",
         ];
         for table in &tables {
             let exists: bool = conn
@@ -1202,6 +1809,46 @@ mod tests {
                 .unwrap_or(false);
             assert!(exists, "Table '{}' should exist", table);
         }
+    }
+
+    #[test]
+    fn migration_v37_media_schema_is_available_and_idempotent() {
+        let db = Database::new_in_memory().expect("should create db");
+        let conn = db.connection().expect("should get connection");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("schema version");
+        assert_eq!(version, 37);
+
+        let run_columns = conn
+            .prepare("PRAGMA table_info(media_runs)")
+            .expect("run columns")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query run columns")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect run columns");
+        for expected in [
+            "client_request_id",
+            "request_json",
+            "status",
+            "attempt",
+            "execution_fingerprint",
+            "priority",
+            "cache_policy",
+        ] {
+            assert!(run_columns.iter().any(|column| column == expected));
+        }
+
+        // A second migration pass must be a no-op and preserve the same version.
+        Database::run_migrations(&conn).expect("v37 should be idempotent");
+        let version_after: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("schema version after rerun");
+        assert_eq!(version_after, 37);
     }
 
     #[test]
@@ -1226,6 +1873,7 @@ mod tests {
             "tab_id",
             "resume_id",
             "metadata",
+            "worker_kind",
         ] {
             assert!(
                 columns.iter().any(|column| column == expected),

@@ -13,13 +13,18 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use cc_panes_core::models::{
     CliTool, CreateSessionRequest as CoreCreateSessionRequest, LaunchProviderSelection,
-    SshConnectionInfo, TerminalReplaySnapshot, TerminalSessionProvenance, WslLaunchInfo,
+    SshConnectionInfo, StoreCheckpointOutcome, TerminalCheckpoint, TerminalReplaySnapshot,
+    TerminalSessionProvenance, WslLaunchInfo,
 };
 use cc_panes_core::services::terminal_service::{KillReason, SessionOutput, SessionStatus};
-use cc_panes_core::services::{SessionStatusInfo, TerminalAdoptionSnapshot, TerminalBackend};
+use cc_panes_core::services::{
+    SessionStatusInfo, SshCredentialService, TerminalAdoptionSnapshot, TerminalBackend,
+};
 use cc_panes_core::utils::error::AppError;
 use cc_panes_core::utils::project_paths_equivalent;
-use cc_panes_core::utils::{atomic_file, normalize_session_request_for_current_host};
+use cc_panes_core::utils::{
+    atomic_file, mint_birth_anchors, normalize_session_request_for_current_host,
+};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -70,6 +75,7 @@ impl DaemonConfig {
         token: String,
         addr: SocketAddr,
         terminal_backend: Arc<dyn TerminalBackend>,
+        ssh_credential_service: Arc<SshCredentialService>,
         ws_emitter: Arc<WsEmitter>,
         default_cwd: String,
     ) -> Self {
@@ -82,6 +88,7 @@ impl DaemonConfig {
                 started_at,
                 shutdown_tx,
                 terminal_backend,
+                ssh_credential_service,
                 ws_emitter,
                 default_cwd,
                 last_activity: parking_lot::RwLock::new(HashMap::new()),
@@ -289,6 +296,7 @@ struct DaemonState {
     started_at: u64,
     shutdown_tx: watch::Sender<bool>,
     terminal_backend: Arc<dyn TerminalBackend>,
+    ssh_credential_service: Arc<SshCredentialService>,
     ws_emitter: Arc<WsEmitter>,
     default_cwd: String,
     /// 会话最后活跃时间（HTTP 访问 / WS 连接 / WS 入站输入均刷新），
@@ -449,6 +457,8 @@ pub struct CreateSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub reused_existing: bool,
+    #[serde(default)]
+    pub resolved_model_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -461,12 +471,23 @@ pub struct ResizeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct WriteRequest {
     pub data: String,
+    /// `"system"` = 前端代答的终端查询回复（CPR / DA / OSC 颜色）。缺省视为用户输入。
+    /// 两者待遇相反：回显开着时按键**应该**回显，代答回复必须抑制。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitRequest {
     pub text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemporarySshPasswordRequest {
+    pub machine_id: String,
+    pub password: String,
 }
 
 #[derive(Deserialize)]
@@ -520,6 +541,10 @@ pub struct ControlWsQuery {
     pub token: Option<String>,
     /// 客户端类型：desktop（默认，计入 desktopClientCount）/ web（不计入）
     pub kind: Option<String>,
+    /// 订阅方实例身份（与 per-session WS 的 instanceId 同源）。hidden 闸门
+    /// 按它把本连接的上报关联到该实例的全部会话订阅；缺失=旧客户端，
+    /// 上报无法关联（闸门对其不生效）。
+    pub instance_id: Option<String>,
 }
 
 pub fn router(config: DaemonConfig) -> Router {
@@ -527,6 +552,10 @@ pub fn router(config: DaemonConfig) -> Router {
         .route("/api/health", get(health))
         .route("/api/daemon/status", get(status))
         .route("/api/daemon/shutdown", post(shutdown))
+        .route(
+            "/api/ssh-credentials/temporary",
+            post(set_temporary_ssh_password),
+        )
         .route("/api/sessions", post(create_session))
         .route("/api/launches/{launch_id}", delete(cancel_launch))
         .route("/api/sessions", get(list_sessions))
@@ -538,6 +567,16 @@ pub fn router(config: DaemonConfig) -> Router {
         .route("/api/sessions/{id}/hook-status", post(hook_status))
         .route("/api/sessions/{id}/output", get(get_session_output))
         .route("/api/sessions/{id}/snapshot", get(get_session_snapshot))
+        .route(
+            "/api/sessions/{id}/recovery-snapshot",
+            get(get_session_recovery_snapshot),
+        )
+        .route(
+            "/api/sessions/{id}/checkpoint",
+            // 显式 16MB body 上限：axum 默认 2MB 会把大照片静默 413（M3b 风险表）。
+            post(upload_session_checkpoint)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/sessions/{id}/write", post(write_session))
         .route("/api/sessions/{id}/submit", post(submit_session))
         .route("/api/sessions/{id}/resize", post(resize_session))
@@ -608,6 +647,34 @@ async fn shutdown(
     authorize(&headers, config.token())?;
     config.request_shutdown();
     Ok(Json(ShutdownResponse { accepted: true }))
+}
+
+async fn set_temporary_ssh_password(
+    State(config): State<DaemonConfig>,
+    headers: HeaderMap,
+    Json(req): Json<TemporarySshPasswordRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    authorize(&headers, config.token())?;
+    let machine_id = req.machine_id.trim();
+    if machine_id.is_empty() || machine_id.len() > 256 {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MACHINE_ID",
+            "machineId must contain between 1 and 256 bytes",
+        ));
+    }
+    if req.password.is_empty() || req.password.len() > 16 * 1024 {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SSH_PASSWORD",
+            "password must contain between 1 and 16384 bytes",
+        ));
+    }
+    config
+        .inner
+        .ssh_credential_service
+        .store_temporary_password(machine_id, &req.password);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn normalized_resume_id(value: Option<&str>) -> Option<&str> {
@@ -747,8 +814,24 @@ async fn create_session(
     let provenance_cli_tool = req.core.cli_tool.as_id().to_string();
     let provenance_resume_id = req.core.resume_id.clone();
     let provenance_origin_layout_id = req.core.origin_layout_id.clone();
-    let provenance_origin_tab_id = req.core.origin_tab_id.clone();
-    let provenance_origin_terminal_pane_id = req.core.origin_terminal_pane_id.clone();
+    // 兜底收口：任何创建路径都不能让会话生下来就没有出生锚点。缺锚点的会话在恢复期
+    // 被身份核对拦下且**永远补不回来**——`save_provenance` 是 ON CONFLICT DO NOTHING，
+    // 而 `list_sessions_missing_provenance` 只找整行缺失，NULL 锚点行不算「缺失」。
+    // 调用方传了就用调用方的（那是前端会真正采用的 id），没传就在这里补一组。
+    // 这里是唯一必经之路，新增创建路径不可能再漏。
+    let fallback_anchors = mint_birth_anchors();
+    let origin_tab_id = req
+        .core
+        .origin_tab_id
+        .clone()
+        .or(Some(fallback_anchors.tab_id));
+    let origin_terminal_pane_id = req
+        .core
+        .origin_terminal_pane_id
+        .clone()
+        .or(Some(fallback_anchors.terminal_pane_id));
+    let provenance_origin_tab_id = origin_tab_id.clone();
+    let provenance_origin_terminal_pane_id = origin_terminal_pane_id.clone();
     let owner = caller_instance(&headers);
     let core_request = normalize_session_request_for_current_host(CoreCreateSessionRequest {
         launch_id: req.core.launch_id,
@@ -763,8 +846,8 @@ async fn create_session(
         workspace_path: req.core.workspace_path,
         workspace_snapshot_id: req.core.workspace_snapshot_id,
         origin_layout_id: req.core.origin_layout_id,
-        origin_tab_id: req.core.origin_tab_id,
-        origin_terminal_pane_id: req.core.origin_terminal_pane_id,
+        origin_tab_id,
+        origin_terminal_pane_id,
         expected_saved_session_id: req.core.expected_saved_session_id,
         launch_claude: req.core.launch_claude,
         cli_tool: req.core.cli_tool,
@@ -788,6 +871,7 @@ async fn create_session(
             Json(CreateSessionResponse {
                 session_id,
                 reused_existing: true,
+                resolved_model_id: None,
             }),
         ));
     }
@@ -797,8 +881,9 @@ async fn create_session(
     let launch_id = core_request.launch_id.clone();
     let runtime_kind = provenance_runtime_kind.clone();
     let backend = config.terminal_backend_arc();
-    let mut create_task = tokio::task::spawn_blocking(move || backend.create_session(core_request));
-    let session_id = match tokio::time::timeout(DAEMON_CREATE_DEADLINE, &mut create_task).await {
+    let mut create_task =
+        tokio::task::spawn_blocking(move || backend.create_session_with_outcome(core_request));
+    let outcome = match tokio::time::timeout(DAEMON_CREATE_DEADLINE, &mut create_task).await {
         Ok(result) => result
             .map_err(|error| {
                 json_error(
@@ -811,9 +896,10 @@ async fn create_session(
         Err(_) => {
             let late_backend = config.terminal_backend_arc();
             tokio::spawn(async move {
-                if let Ok(Ok(session_id)) = create_task.await {
+                if let Ok(Ok(outcome)) = create_task.await {
                     let _ = tokio::task::spawn_blocking(move || {
-                        late_backend.kill_with_reason(&session_id, KillReason::LaunchTimeout)
+                        late_backend
+                            .kill_with_reason(&outcome.session_id, KillReason::LaunchTimeout)
                     })
                     .await;
                 }
@@ -843,6 +929,8 @@ async fn create_session(
             ));
         }
     };
+    let session_id = outcome.session_id;
+    let resolved_model_id = outcome.resolved_model_id;
     config.touch_session(&session_id);
     // create+claim 原子化（docs/61 评审 #2）：会话对外可见前就把写权限归给创建者，
     // 否则"先创建后 claim"之间存在窗口，另一实例可以抢走刚建好的会话。
@@ -889,6 +977,7 @@ async fn create_session(
         Json(CreateSessionResponse {
             session_id,
             reused_existing: false,
+            resolved_model_id,
         }),
     ))
 }
@@ -1180,10 +1269,13 @@ async fn write_session(
         "terminal-input.trace daemon.write_session"
     );
     config.touch_session(&id);
-    config
-        .terminal_backend()
-        .write(&id, &req.data)
-        .map_err(not_found_from_error)?;
+    let backend = config.terminal_backend();
+    let write = if req.source.as_deref() == Some("system") {
+        backend.write_reply(&id, &req.data)
+    } else {
+        backend.write(&id, &req.data)
+    };
+    write.map_err(not_found_from_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1232,6 +1324,68 @@ async fn get_session_snapshot(
         .map_err(internal_error)?
         .ok_or_else(|| not_found("Session not found"))?;
     Ok(Json(snapshot))
+}
+
+/// checkpoint+delta 结构化恢复快照（M3b-3）。无照片/失效照片时 checkpoint
+/// 为 null、delta 为全窗口——前端消费方只有一个形状。
+async fn get_session_recovery_snapshot(
+    State(config): State<DaemonConfig>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<
+    Json<cc_panes_core::models::TerminalRecoverySnapshot>,
+    (StatusCode, Json<serde_json::Value>),
+> {
+    authorize(&headers, config.token())?;
+    config.touch_session(&id);
+    let snapshot = config
+        .terminal_backend()
+        .get_session_recovery_snapshot(&id)
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("Session not found"))?;
+    Ok(Json(snapshot))
+}
+
+/// 前端上传终端画面照片（M3b-2）。
+///
+/// 写权限过 ensure_may_write（照片影响所有客户端的恢复数据，只读镜像端不得
+/// 污染）。拒收以 409 + 结构化 code 返回（幂等：重复上传同锚点 = STALE_ANCHOR）；
+/// 会话不存在 404；旧 daemon 无此路由（app 侧 capability 探测点）。
+async fn upload_session_checkpoint(
+    State(config): State<DaemonConfig>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(checkpoint): Json<TerminalCheckpoint>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    authorize(&headers, config.token())?;
+    let _visibility = config.inner.session_visibility.read().await;
+    ensure_may_write(&config, &id, &headers)?;
+    config.touch_session(&id);
+    let outcome = config
+        .terminal_backend()
+        .store_session_checkpoint(&id, checkpoint)
+        .map_err(not_found_from_error)?;
+    match outcome {
+        StoreCheckpointOutcome::Accepted { anchor_seq } => Ok(Json(serde_json::json!({
+            "accepted": true,
+            "anchorSeq": anchor_seq,
+        }))),
+        rejected => {
+            let code = match rejected {
+                StoreCheckpointOutcome::RejectedStaleAnchor => "STALE_ANCHOR",
+                StoreCheckpointOutcome::RejectedAnchorGap => "ANCHOR_GAP",
+                StoreCheckpointOutcome::RejectedFutureAnchor => "FUTURE_ANCHOR",
+                StoreCheckpointOutcome::RejectedEpochMismatch => "EPOCH_MISMATCH",
+                StoreCheckpointOutcome::RejectedTooLarge => "TOO_LARGE",
+                StoreCheckpointOutcome::Accepted { .. } => unreachable!("handled above"),
+            };
+            Err(json_error(
+                StatusCode::CONFLICT,
+                code,
+                "checkpoint rejected by replay buffer",
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1302,11 +1456,78 @@ async fn ws_control(
     }
 
     let is_desktop = query.kind.as_deref().unwrap_or("desktop") == "desktop";
-    Ok(ws.on_upgrade(move |socket| handle_control_ws(socket, config, is_desktop)))
+    let instance_id = query.instance_id.clone();
+    Ok(ws.on_upgrade(move |socket| handle_control_ws(socket, config, is_desktop, instance_id)))
 }
 
-async fn handle_control_ws(socket: WebSocket, config: DaemonConfig, is_desktop: bool) {
+/// control 通道的入站消息（客户端 → daemon）。
+///
+/// 此前 control 是单向的（入站 Text 直接丢弃），hidden 上报需要这条
+/// 上行路。旧 daemon 收到 hidden 上报会静默忽略——所以 app 侧**不能假设上报
+/// 生效**，前端 512KB 积压必须继续兜底。
+/// 一条已消费身份事件的 ack 键（sessionId + 消费到的 resumeId）。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentityAckEntry {
+    session_id: String,
+    resume_id: String,
+}
+
+/// 一个会话的输出投递回执（累计 endSeq，B-5）。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OutputAckEntry {
+    session_id: String,
+    processed_end_seq: u64,
+}
+
+/// 一个共享 MCP server 的运行中 HTTP 端点。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedMcpUrlEntry {
+    name: String,
+    url: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ControlInboundMessage {
+    /// 声明该连接当前看不见哪些会话（全量覆盖，不是增量）。
+    HiddenSessions { sessions: Vec<String> },
+    /// 前端已消化到的累计 endSeq（docs/71 §9.2 B-5）。语义是"解析完**或**被
+    /// 任何丢弃路径丢弃"，累计值故重复/乱序/丢失都能自愈。旧 app 不发本消息——
+    /// daemon 侧 `ever_acked` 保持 false，闸门据此降级放行，行为等同回执机制之前。
+    OutputAck { sessions: Vec<OutputAckEntry> },
+    /// 桌面端确认已消费这些身份事件（outbox ack，docs/86 3.1）。留存条目
+    /// 据此移除，app 重启后不再全量重放历史事件。旧 app 不发本消息——
+    /// 留存照旧累积，行为等同 ack 机制之前。
+    IdentityAck { events: Vec<IdentityAckEntry> },
+    /// 共享 MCP running URL 全量表（全量覆盖）。server 子进程归 app 所有，
+    /// daemon 侧 running map 恒空，只能靠推送拿到真值。
+    SharedMcpUrls { servers: Vec<SharedMcpUrlEntry> },
+    #[serde(other)]
+    Unknown,
+}
+
+async fn handle_control_ws(
+    socket: WebSocket,
+    config: DaemonConfig,
+    is_desktop: bool,
+    instance_id: Option<String>,
+) {
     let _guard = is_desktop.then(|| config.register_desktop_client());
+    // hidden 按连接记账。**优先用客户端自报的 instanceId**——它与该实例全部
+    // per-session WS 的 instanceId 同源，闸门靠这个同源性把「control 上报的
+    // hidden 集合」关联到「会话订阅」。旧客户端缺失时退回进程内计数（此时
+    // 上报无法关联到任何订阅，闸门对其不生效——设计内的降级）。
+    static CONTROL_CONNECTION_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let connection_id = instance_id.unwrap_or_else(|| {
+        format!(
+            "ctl-{}",
+            CONTROL_CONNECTION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    });
     if is_desktop {
         info!(
             desktop_client_count = config.desktop_client_count(),
@@ -1333,10 +1554,56 @@ async fn handle_control_ws(socket: WebSocket, config: DaemonConfig, is_desktop: 
                         }
                     }
                     Message::Close(_) => break,
+                    Message::Text(text) => {
+                        match serde_json::from_str::<ControlInboundMessage>(&text) {
+                            Ok(ControlInboundMessage::HiddenSessions { sessions }) => {
+                                config
+                                    .ws_emitter()
+                                    .set_hidden_sessions(&connection_id, &sessions);
+                            }
+                            Ok(ControlInboundMessage::IdentityAck { events }) => {
+                                let keys: Vec<(String, String)> = events
+                                    .into_iter()
+                                    .map(|entry| (entry.session_id, entry.resume_id))
+                                    .collect();
+                                config.ws_emitter().ack_identity_events(&keys);
+                            }
+                            Ok(ControlInboundMessage::OutputAck { sessions }) => {
+                                for entry in sessions {
+                                    config.terminal_backend().ack_terminal_output(
+                                        &entry.session_id,
+                                        entry.processed_end_seq,
+                                    );
+                                }
+                            }
+                            Ok(ControlInboundMessage::SharedMcpUrls { servers }) => {
+                                if is_desktop {
+                                    let urls = servers
+                                        .into_iter()
+                                        .map(|entry| (entry.name, entry.url))
+                                        .collect::<HashMap<_, _>>();
+                                    config
+                                        .terminal_backend()
+                                        .set_shared_mcp_url_override(Some(urls));
+                                }
+                            }
+                            // 未知消息静默忽略：新版 app 对旧 daemon 发新消息时
+                            // 不应把连接搞崩。
+                            Ok(ControlInboundMessage::Unknown) | Err(_) => {}
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+    }
+    // 连接结束：清掉它的 hidden 标记，否则重连后的新订阅会被旧标记压住，
+    // 表现为「重连后永久收不到输出」且零报错。
+    config.ws_emitter().clear_connection_hidden(&connection_id);
+
+    if is_desktop {
+        config.terminal_backend().set_shared_mcp_url_override(None);
+        info!("shared MCP URL cache cleared; new sessions will not inject shared MCP");
     }
 
     if is_desktop {
@@ -1356,7 +1623,11 @@ async fn handle_ws(
 ) {
     config.touch_session(&session_id);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut output_rx = config.ws_emitter().subscribe(&session_id);
+    // caller = per-session WS 的 instanceId（WsQuery 既有字段）——与 control
+    // 连接同源，hidden 闸门据此定位到本连接。
+    let mut output_rx = config
+        .ws_emitter()
+        .subscribe_with_connection(&session_id, caller.clone());
     let send_session_id = session_id.clone();
 
     let send_task = tokio::spawn(async move {
@@ -1508,12 +1779,51 @@ pub async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// 跨侧契约：app 侧 control link 发的 hiddenSessions JSON 必须能被这里
+    /// 解析（两边各自演进时这条测试是唯一的形状锁）。
+    #[test]
+    fn control_inbound_hidden_sessions_parses() {
+        let msg: ControlInboundMessage =
+            serde_json::from_str(r#"{"type":"hiddenSessions","sessions":["s1","s2"]}"#)
+                .expect("parse");
+        match msg {
+            ControlInboundMessage::HiddenSessions { sessions } => {
+                assert_eq!(sessions, vec!["s1".to_string(), "s2".to_string()]);
+            }
+            other => panic!("expected HiddenSessions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_inbound_shared_mcp_urls_parses() {
+        let msg: ControlInboundMessage = serde_json::from_str(
+            r#"{"type":"sharedMcpUrls","servers":[{"name":"wechat","url":"http://127.0.0.1:3100/mcp"}]}"#,
+        )
+        .expect("parse");
+        match msg {
+            ControlInboundMessage::SharedMcpUrls { servers } => {
+                assert_eq!(servers.len(), 1);
+                assert_eq!(servers[0].name, "wechat");
+                assert_eq!(servers[0].url, "http://127.0.0.1:3100/mcp");
+            }
+            other => panic!("expected SharedMcpUrls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_inbound_unknown_is_tolerated() {
+        let msg: ControlInboundMessage =
+            serde_json::from_str(r#"{"type":"futureThing","x":1}"#).expect("parse");
+        assert!(matches!(msg, ControlInboundMessage::Unknown));
+    }
     use std::sync::{Arc, Mutex};
 
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
     use cc_panes_core::models::TerminalBufferMode;
     use cc_panes_core::services::terminal_service::SessionStatus;
+    use cc_panes_core::services::CreateSessionOutcome;
     use cc_panes_core::utils::AppResult;
     use tower::ServiceExt;
 
@@ -1538,21 +1848,49 @@ mod tests {
         assert!(!body.to_string().contains("apiKey"));
     }
 
+    #[test]
+    fn create_session_response_serializes_an_explicit_null_resolved_model() {
+        let value = serde_json::to_value(CreateSessionResponse {
+            session_id: "session-native".to_string(),
+            reused_existing: false,
+            resolved_model_id: None,
+        })
+        .expect("serialize create response");
+
+        assert!(value.get("resolvedModelId").is_some());
+        assert!(value["resolvedModelId"].is_null());
+    }
+
     #[derive(Default)]
     struct MockTerminalBackend {
         created: Mutex<Vec<CoreCreateSessionRequest>>,
+        resolved_model_id: Mutex<Option<String>>,
         writes: Mutex<Vec<(String, String)>>,
         submits: Mutex<Vec<(String, String)>>,
         resizes: Mutex<Vec<(String, u16, u16)>>,
         kills: Mutex<Vec<String>>,
         kill_reasons: Mutex<Vec<(String, KillReason)>>,
         hook_statuses: Mutex<Vec<(String, SessionStatus)>>,
+        checkpoints: Mutex<Vec<(String, TerminalCheckpoint)>>,
+        recovery_snapshot_calls: Mutex<Vec<String>>,
     }
 
     impl TerminalBackend for MockTerminalBackend {
         fn create_session(&self, request: CoreCreateSessionRequest) -> AppResult<String> {
             self.created.lock().unwrap().push(request);
             Ok("session-1".to_string())
+        }
+
+        fn create_session_with_outcome(
+            &self,
+            request: CoreCreateSessionRequest,
+        ) -> AppResult<CreateSessionOutcome> {
+            let session_id = self.create_session(request)?;
+            Ok(CreateSessionOutcome {
+                session_id,
+                reused_existing: false,
+                resolved_model_id: self.resolved_model_id.lock().unwrap().clone(),
+            })
         }
 
         fn write(&self, session_id: &str, data: &str) -> AppResult<()> {
@@ -1646,6 +1984,57 @@ mod tests {
                 .push((session_id.to_string(), status));
             Ok(())
         }
+
+        fn store_session_checkpoint(
+            &self,
+            session_id: &str,
+            checkpoint: TerminalCheckpoint,
+        ) -> AppResult<StoreCheckpointOutcome> {
+            // 约定：只有 "session-1" 存在；anchor 0 模拟 stale 拒收。
+            if session_id != "session-1" {
+                return Err(AppError::NotFound(format!(
+                    "Session not found: {session_id}"
+                )));
+            }
+            if checkpoint.anchor_seq == 0 {
+                return Ok(StoreCheckpointOutcome::RejectedStaleAnchor);
+            }
+            let anchor_seq = checkpoint.anchor_seq;
+            self.checkpoints
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), checkpoint));
+            Ok(StoreCheckpointOutcome::Accepted { anchor_seq })
+        }
+
+        /// 约定同 store：只有 "session-1" 存在，其余返回 None（→ handler 404）。
+        fn get_session_recovery_snapshot(
+            &self,
+            session_id: &str,
+        ) -> AppResult<Option<cc_panes_core::models::TerminalRecoverySnapshot>> {
+            self.recovery_snapshot_calls
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+            if session_id != "session-1" {
+                return Ok(None);
+            }
+            Ok(Some(cc_panes_core::models::TerminalRecoverySnapshot {
+                checkpoint: Some(TerminalCheckpoint {
+                    checkpoint_epoch: 7,
+                    anchor_seq: 5,
+                    snapshot_ansi: "PHOTO".to_string(),
+                    buffer_mode: TerminalBufferMode::Normal,
+                    cols: 80,
+                    rows: 24,
+                    checkpointed_at_ms: 1,
+                }),
+                delta: "TAIL".to_string(),
+                buffer_mode: TerminalBufferMode::Normal,
+                end_seq: 9,
+                checkpoint_epoch: 7,
+            }))
+        }
     }
 
     fn test_config(token: &str, addr: &str, backend: Arc<MockTerminalBackend>) -> DaemonConfig {
@@ -1653,9 +2042,63 @@ mod tests {
             token.to_string(),
             addr.parse().expect("socket addr"),
             backend,
+            Arc::new(SshCredentialService::new_memory()),
             Arc::new(WsEmitter::new()),
             "/default/project".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn temporary_ssh_password_route_requires_auth_and_updates_daemon_memory() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let credentials = Arc::new(SshCredentialService::new_memory());
+        let config = DaemonConfig::new(
+            "secret".to_string(),
+            "127.0.0.1:12345".parse().expect("socket addr"),
+            backend,
+            credentials.clone(),
+            Arc::new(WsEmitter::new()),
+            "/default/project".to_string(),
+        );
+        let body = serde_json::json!({
+            "machineId": "machine-1",
+            "password": "temporary-secret",
+        })
+        .to_string();
+
+        let unauthorized = router(config.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ssh-credentials/temporary")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let accepted = router(config)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ssh-credentials/temporary")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            credentials
+                .load_connection_password("machine-1")
+                .expect("load password")
+                .as_deref(),
+            Some("temporary-secret")
+        );
     }
 
     fn mark_session_live(backend: &MockTerminalBackend) {
@@ -1715,6 +2158,181 @@ mod tests {
                 resume_id: Some("resume-1".to_string()),
                 created_at_ms: 1,
             },
+        );
+    }
+
+    fn checkpoint_upload_request(session_id: &str, anchor_seq: u64, token: bool) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{session_id}/checkpoint"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if token {
+            builder = builder.header(header::AUTHORIZATION, "Bearer secret");
+        }
+        builder
+            .body(Body::from(
+                serde_json::json!({
+                    "checkpointEpoch": 7,
+                    "anchorSeq": anchor_seq,
+                    "snapshotAnsi": "PHOTO",
+                    "bufferMode": "normal",
+                    "cols": 80,
+                    "rows": 24,
+                    "checkpointedAtMs": 1,
+                })
+                .to_string(),
+            ))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn checkpoint_upload_accepts_and_returns_anchor_seq() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18094", backend.clone());
+
+        let response = router(config)
+            .oneshot(checkpoint_upload_request("session-1", 5, true))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["accepted"], true);
+        assert_eq!(body["anchorSeq"], 5);
+        let stored = backend.checkpoints.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0, "session-1");
+        assert_eq!(stored[0].1.snapshot_ansi, "PHOTO");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_upload_rejection_maps_to_409_with_structured_code() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18095", backend);
+
+        let response = router(config)
+            .oneshot(checkpoint_upload_request("session-1", 0, true))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["code"], "STALE_ANCHOR");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_upload_requires_token_and_existing_session() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18096", backend);
+
+        let unauthorized = router(config.clone())
+            .oneshot(checkpoint_upload_request("session-1", 5, false))
+            .await
+            .expect("unauthorized response");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = router(config)
+            .oneshot(checkpoint_upload_request("session-nope", 5, true))
+            .await
+            .expect("missing response");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ===== recovery-snapshot 读链（M3b-3）=====
+
+    fn recovery_snapshot_request(session_id: &str, token: bool) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(format!("/api/sessions/{session_id}/recovery-snapshot"));
+        if token {
+            builder = builder.header(header::AUTHORIZATION, "Bearer secret");
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json")
+    }
+
+    #[tokio::test]
+    async fn recovery_snapshot_requires_token() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18097", backend.clone());
+
+        let response = router(config)
+            .oneshot(recovery_snapshot_request("session-1", false))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            backend.recovery_snapshot_calls.lock().unwrap().is_empty(),
+            "鉴权失败必须在碰后端之前短路"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_snapshot_returns_checkpoint_and_delta_shape() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18098", backend.clone());
+
+        let response = router(config.clone())
+            .oneshot(recovery_snapshot_request("session-1", true))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["checkpoint"]["snapshotAnsi"], "PHOTO");
+        assert_eq!(body["checkpoint"]["anchorSeq"], 5);
+        assert_eq!(body["delta"], "TAIL");
+        assert_eq!(body["bufferMode"], "normal");
+        assert_eq!(body["endSeq"], 9);
+        assert_eq!(body["checkpointEpoch"], 7);
+        assert_eq!(
+            backend.recovery_snapshot_calls.lock().unwrap().as_slice(),
+            ["session-1"]
+        );
+        // 读快照算活动：不 touch 的话恢复中的会话会被 idle reaper 当死会话收掉。
+        assert!(
+            config.session_activity_snapshot().contains_key("session-1"),
+            "读 recovery-snapshot 必须刷新会话活跃时间"
+        );
+    }
+
+    /// 404 必须带结构化 `code=NOT_FOUND`。这是 app 侧区分「会话真没了」与
+    /// 「旧 daemon 缺这条路由」的**唯一**信号：裸 404 会被判成
+    /// CHECKPOINT_UNSUPPORTED，把一次正常的会话消失升级成永久能力关断。
+    #[tokio::test]
+    async fn recovery_snapshot_missing_session_is_404_with_structured_code() {
+        let backend = Arc::new(MockTerminalBackend::default());
+        let config = test_config("secret", "127.0.0.1:18099", backend);
+
+        let response = router(config)
+            .oneshot(recovery_snapshot_request("session-nope", true))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["code"], "NOT_FOUND",
+            "裸 404 会被 app 侧误判成旧 daemon 缺路由"
         );
     }
 
@@ -2342,6 +2960,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_routes_require_token_and_delegate_to_backend() {
         let backend = Arc::new(MockTerminalBackend::default());
+        *backend.resolved_model_id.lock().unwrap() = Some("provider-default".to_string());
         let app = router(test_config("secret", "127.0.0.1:18084", backend.clone()));
 
         let unauthorized = app
@@ -2380,6 +2999,10 @@ mod tests {
         let response: CreateSessionResponse =
             serde_json::from_slice(&bytes).expect("create response");
         assert_eq!(response.session_id, "session-1");
+        assert_eq!(
+            response.resolved_model_id.as_deref(),
+            Some("provider-default")
+        );
         assert_eq!(
             backend.created.lock().unwrap()[0]
                 .extra_env

@@ -8,6 +8,7 @@ import {
 import { useRightDockStore } from "@/stores/useRightDockStore";
 import { useWorkspacesStore } from "@/stores/useWorkspacesStore";
 import type { Workspace } from "@/types";
+import { SETTINGS_NAVIGATE_EVENT } from "@/components/settings/settingsNavigation";
 import { FEATURE_TIPS, resolveTipProjectPath } from "./featureTipRegistry";
 
 const workspace: Workspace = {
@@ -43,7 +44,6 @@ describe("扩容的六条 tip", () => {
       activeView: "explorer",
       sidebarVisible: true,
       orchestrationOverlayOpen: false,
-      resourcesTab: "providers",
     });
     useDialogStore.setState({ worktreeManagerRequestPath: null, aiPanelOpen: false });
     useRightDockStore.setState({ visible: false, activeView: "git" });
@@ -54,7 +54,6 @@ describe("扩容的六条 tip", () => {
       "dispatch-orchestration",
       "worktree-isolation",
       "ai-panel",
-      "skills",
       "right-dock",
       "browser-tab",
     ];
@@ -64,11 +63,15 @@ describe("扩容的六条 tip", () => {
     }
   });
 
-  it("派工编排：试试看打开任务编排面板；模块关掉或没有项目时不候选", () => {
+  it("派工编排：试试看打开右侧坞任务编排；模块关掉或没有项目时不候选", () => {
     expect(tip("dispatch-orchestration").eligible?.()).toBe(true);
 
     tip("dispatch-orchestration").tryAction?.();
-    expect(useActivityBarStore.getState().orchestrationOverlayOpen).toBe(true);
+    expect(useActivityBarStore.getState().orchestrationOverlayOpen).toBe(false);
+    expect(useRightDockStore.getState()).toMatchObject({
+      visible: true,
+      activeView: "orchestration",
+    });
 
     useWorkspacesStore.setState({ workspaces: [{ ...workspace, projects: [] }] });
     expect(tip("dispatch-orchestration").eligible?.()).toBe(false);
@@ -123,20 +126,6 @@ describe("扩容的六条 tip", () => {
 
     expect(useDialogStore.getState().aiPanelOpen).toBe(true);
     expect(useRightDockStore.getState().visible).toBe(false);
-  });
-
-  it("skill：试试看直达资源中心的 Skills 页（完整清单所在），不是只有四项的运行配置勾选清单", () => {
-    expect(tip("skills").eligible?.()).toBe(true);
-
-    tip("skills").tryAction?.();
-    expect(useActivityBarStore.getState().appViewMode).toBe("resources");
-    expect(useActivityBarStore.getState().resourcesTab).toBe("skills");
-
-    const preferences = useModulePrefsStore.getState().preferences;
-    useModulePrefsStore.setState({
-      preferences: { ...preferences, resources: { ...preferences.resources, enabled: false } },
-    });
-    expect(tip("skills").eligible?.()).toBe(false);
   });
 
   it("右坞：试试看直接改 store 打开，不依赖快捷键分发", () => {
@@ -208,5 +197,26 @@ describe("试试看不会在缺前置条件时静默无反应", () => {
     expect(spy).not.toHaveBeenCalled();
     expect(tip("worktree-isolation").eligible?.()).toBe(false);
     spy.mockRestore();
+  });
+});
+
+describe("界面形态 tip", () => {
+  beforeEach(() => {
+    useDialogStore.setState({ settingsOpen: false });
+  });
+
+  it("打开主题设置的形态区域", () => {
+    const navigate = vi.fn();
+    window.addEventListener(SETTINGS_NAVIGATE_EVENT, navigate);
+
+    tip("interface-shapes").tryAction?.();
+
+    expect(useDialogStore.getState().settingsOpen).toBe(true);
+    expect(navigate).toHaveBeenCalledOnce();
+    expect((navigate.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      paneId: "theme",
+      targetSectionId: "theme-shape",
+    });
+    window.removeEventListener(SETTINGS_NAVIGATE_EVENT, navigate);
   });
 });

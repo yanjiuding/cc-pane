@@ -155,6 +155,9 @@ fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
         spec_service: Arc::new(SpecService::new(spec_repo, todo_service)),
         task_binding_service: Arc::new(TaskBindingService::new(task_binding_repo)),
         launch_history_service,
+        media_service: Arc::new(cc_panes_core::services::MediaService::new(Arc::new(
+            cc_panes_core::repository::MediaRepository::new(db.clone()),
+        ))),
         layout_snapshot_service: Arc::new(LayoutSnapshotService::new(db.clone())),
         launch_profile_service,
         quick_command_service: Arc::new(cc_panes_core::services::QuickCommandService::new(
@@ -273,6 +276,44 @@ async fn workspace_routes_match_core_service_operations() {
         updated_workspace.launch_profile_id.as_deref(),
         Some("profile-a")
     );
+
+    // 归档是逻辑删除：条目留在 workspace.json 里，只多一个时间戳，可恢复
+    set_workspace_project_archived(
+        State(state.clone()),
+        Path(("team-a".to_string(), project.id.clone())),
+        Json(WorkspaceArchivedRequest { archived: true }),
+    )
+    .await
+    .expect("archive workspace project");
+    let Json(archived_workspace) = get_workspace(State(state.clone()), Path("team-a".to_string()))
+        .await
+        .expect("get workspace after archiving project");
+    assert_eq!(archived_workspace.projects.len(), 1);
+    assert!(archived_workspace.projects[0].archived_at.is_some());
+
+    set_workspace_archived(
+        State(state.clone()),
+        Path("team-a".to_string()),
+        Json(WorkspaceArchivedRequest { archived: true }),
+    )
+    .await
+    .expect("archive workspace");
+    let Json(archived_workspace) = get_workspace(State(state.clone()), Path("team-a".to_string()))
+        .await
+        .expect("get archived workspace");
+    assert!(archived_workspace.archived_at.is_some());
+
+    set_workspace_archived(
+        State(state.clone()),
+        Path("team-a".to_string()),
+        Json(WorkspaceArchivedRequest { archived: false }),
+    )
+    .await
+    .expect("restore workspace");
+    let Json(restored_workspace) = get_workspace(State(state.clone()), Path("team-a".to_string()))
+        .await
+        .expect("get restored workspace");
+    assert!(restored_workspace.archived_at.is_none());
 
     remove_workspace_project(
         State(state.clone()),
